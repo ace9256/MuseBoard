@@ -30,10 +30,17 @@ weekday 9vh, hint 6vh. Native chrome 12–24sp, 4-base spacing,
 touch targets ≥48dp.
 
 ## Layout
-Landscape-first: clock left, quiet muted rule, date/weekday/hint right
-column. Bottom native chrome: status + mic meter left, 講嘢 centre
-(primary), 設定 right. No identical-card grid, no emoji icons,
-no tracked-out caps eyebrows, no middle-dot meta strings.
+Standby is pushed HTML (v0.1.6), not native views: lake background +
+shade native behind a transparent page; in the page, brand/clock/date/
+weather card/schedule left, animated avatar disc right, signal frame
+inside the S8 curved-edge safe inset (5vh top/bottom, 2.5vw sides),
+bottom padding 24vh clearing the native chrome row (status + mic
+meter left, 講嘢 centre primary, 設定 right). Avatar disc is square,
+`min(32vw, 52vh)`, so it can never cross the frame or the chrome.
+Weather card always renders (default 板橋区； 「天気取得中…」 until
+data lands) — a card that only appears after a successful fetch
+reads as "not added". Layout changes ship by `board.show` push
+using the `window.__mbData` contract in README, never by APK.
 
 ## Do / Don't
 - Do keep pushed boards (board.show HTML) on these tokens.

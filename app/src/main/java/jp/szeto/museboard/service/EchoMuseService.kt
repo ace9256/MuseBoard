@@ -590,15 +590,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val kiosk = p.getBoolean(KEY_KIOSK_ENABLED, true)
         val diagLog = p.getBoolean(KEY_DIAG_LOG_ENABLED, true)
         val board = p.getBoolean(KEY_BOARD_ENABLED, true)
-        // Board region: absent keys mean "not selected" (the default);
-        // the board shows nothing until the user picks a region.
-        val prefCode = p.getString(KEY_BOARD_PREF_CODE, null)
-        // MuseBoard default: 板橋区 (Szeto's home) until he picks
-        // otherwise; an explicit "not selected" is remembered via
-        // KEY_BOARD_REGION_SET and does not resurrect the default.
+        // MuseBoard default region: 板橋区 (Szeto's home). The
+        // weather card is part of the standby screen, so the
+        // region is never null: an unset or previously-cleared
+        // region falls back to 板橋区, and settings cycling wraps
+        // around instead of landing on "not selected" (which made
+        // the weather card silently never appear).
         // Codes verified against the JMA area master 2026-12-24.
+        val prefCode = p.getString(KEY_BOARD_PREF_CODE, null)
         val region = if (prefCode.isNullOrEmpty()) {
-            if (p.getBoolean(KEY_BOARD_REGION_SET, false)) null else BoardRegion(
+            BoardRegion(
                 prefCode = "130000", prefName = "東京都",
                 areaCode = "130010", areaName = "東京地方",
                 cityCode = "1311900", cityName = "板橋区",
@@ -1613,16 +1614,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
         val current = _state.value.boardRegion
         val idx = options.indexOfFirst { it.code == current?.prefCode }
-        // Cycle order: not selected -> options[0] -> ... -> last -> not selected.
-        val next: RegionOption? = when {
-            idx < 0 && current == null -> options.first()
+        // Cycle order: options[0] -> ... -> last -> options[0].
+        // Never "not selected": the standby weather card always
+        // has a region (default 板橋区).
+        val next: RegionOption = when {
             idx < 0 -> options.first()
             idx + 1 < options.size -> options[idx + 1]
-            else -> null
-        }
-        if (next == null) {
-            if (current != null) applyBoardRegion(null)
-            return
+            else -> options.first()
         }
         val master = areaMasterCache
         val areas = master?.officeAreas?.get(next.code).orEmpty()

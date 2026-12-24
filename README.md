@@ -12,7 +12,22 @@ through the Muse gadget protocol.
 - **Canvas**: `board.show {html}` gadget command renders the HTML
   full-screen in a WebView (JavaScript on, inline CSS/JS). The HTML
   is saved to `files/board.html` and restored on restart.
-  `board.clear` returns to the default clock board.
+  `board.clear` returns to the standby screen.
+- **Standby is HTML too** (v0.1.6): clock/date, weather card
+  (default 板橋区， region in settings), schedule, animated avatar
+  disc, signal frame and the destination nameplate all live in the
+  page, not in native views. Restyling the standby = pushing new
+  HTML with `board.show`; no APK build/install. Native code feeds
+  live data into any page that defines `window.__mbData(d)`:
+  `d = {frameColor, avatarSrc, avatarVisible, avatarVw,
+  weather:{region,current,condition,high,low,precip,warning},
+  schedule:[string], nameplate:{show,text}}`. `avatarSrc` is a
+  `file://` clip (synced idle/waking/working by call phase, else
+  the bundled idle extracted to filesDir); the page plays it in a
+  muted looping `<video>`. The clock is a JS timer in the page.
+  Keep standby content inside the safe frame (S8 curved edges:
+  ~5vh top/bottom, ~2.5vw sides) and clear of the native bottom
+  chrome row (~24vh bottom padding).
 - **Pinned note**: `display.card {text}` pins a short note over the
   canvas (empty string clears).
 - **Health**: `echomuse.health` reports SDK version, uptime, memory,

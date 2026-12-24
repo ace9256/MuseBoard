@@ -6,12 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
 import android.graphics.Typeface
-import android.media.MediaPlayer
-import android.view.Surface
-import android.view.TextureView
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -24,6 +19,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -32,14 +28,14 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.ImageView
 import android.widget.TextView
-import android.os.Handler
-import android.os.Looper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import jp.szeto.museboard.CrashActivity
 import jp.szeto.museboard.R
 import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
 import jp.szeto.museboard.CrashHandler
 import jp.szeto.museboard.service.CallPhase
 import jp.szeto.museboard.service.EchoMuseRuntime
@@ -53,10 +49,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * MuseBoard canvas: standby screen is a full-screen WebView; Muse
- * pushes arbitrary HTML via `board.show`. Native chrome (status,
- * mic meter, talk/gear, call + settings overlays) follows DESIGN.md
- * tokens: live-house stage black, penlight amber as the one accent.
+ * MuseBoard canvas: the standby screen itself is HTML in a
+ * full-screen WebView (bundled STANDBY_HTML by default, replaced
+ * wholesale when Muse pushes a layout via `board.show`, restored
+ * by `board.clear`). Layout changes are pushes, never APK
+ * installs. Native code keeps only what HTML cannot do: call,
+ * wake word, settings, bottom chrome, the lake background behind
+ * the transparent page, and feeding live data (weather, schedule,
+ * avatar clip, signal-frame colour, nameplate) into the page via
+ * `window.__mbData(...)` — see STANDBY_HTML for the contract.
  */
 class MainActivity : Activity() {
     private lateinit var webView: WebView
@@ -100,27 +101,10 @@ class MainActivity : Activity() {
     private var avatarWidthPct: Int
         get() = uiPrefs.getInt("avatar_width_pct", 28)
         set(v) { uiPrefs.edit().putInt("avatar_width_pct", v).apply() }
-    private lateinit var avatarView: TextureView
-    private var avatarPlayer: MediaPlayer? = null
-    private var playingAvatarKey: String? = null
-    private lateinit var standbyClock: TextView
-    private lateinit var standbyDate: TextView
-    private lateinit var standbyInfo: TextView
-    private lateinit var standbyDest: TextView
-    private lateinit var signalFrame: View
-    private lateinit var brandView: TextView
     private lateinit var gearButton: Button
-    private val clockHandler = Handler(Looper.getMainLooper())
-    private val clockTick = object : Runnable {
-        override fun run() {
-            if (::standbyClock.isInitialized) {
-                val now = Date()
-                standbyClock.text = SimpleDateFormat("HH:mm", Locale.JAPAN).format(now)
-                standbyDate.text = SimpleDateFormat("M月d日 EEEE", Locale.JAPAN).format(now)
-            }
-            clockHandler.postDelayed(this, 1000)
-        }
-    }
+    /** Last JSON pushed into the page; render() fires on mic-level
+     *  updates too, so identical data must not re-inject. */
+    private var lastInjectedData: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -140,26 +124,7 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         applyPhoneModeForOrientation()
         applyImmersiveFullscreen()
-        applySafeInsets()
         applyLayoutPrefs()
-    }
-
-    /** Galaxy S8 Infinity Display: the curved long edges become the
-     *  top/bottom edges in landscape. Anything drawn within ~16dp of
-     *  them is bent/clipped (v0.1.3 signal frame at 6dp was cut
-     *  through on the top edge). Backgrounds bleed to the edge;
-     *  frame + controls stay inside the flat area. */
-    private fun applySafeInsets() {
-        if (!::signalFrame.isInitialized) return
-        val dm = resources.displayMetrics
-        val landscape = dm.widthPixels > dm.heightPixels
-        val curve = dp(16); val flat = dp(12)
-        signalFrame.layoutParams = FrameLayout.LayoutParams(-1, -1).apply {
-            leftMargin = if (landscape) flat else curve
-            rightMargin = if (landscape) flat else curve
-            topMargin = if (landscape) curve else flat
-            bottomMargin = if (landscape) curve else flat
-        }
     }
 
     /** Fork semantics: phone mode (foreground gate on wake detection)
@@ -281,35 +246,32 @@ class MainActivity : Activity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            setBackgroundColor(BASE)
+            // Standby HTML plays the avatar clip from a local file
+            // (bundled idle extracted to filesDir, or the synced
+            // idle/waking/working clips) and autoplays it muted.
+            @Suppress("DEPRECATION")
+            settings.allowFileAccess = true
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            // Transparent: the lake background + shade behind the
+            // page show through; pushed boards paint their own bg.
+            setBackgroundColor(Color.TRANSPARENT)
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String) {
+                    lastInjectedData = null
+                    injectData(EchoMuseRuntime.state.value)
+                    applyBoardScale()
+                }
+            }
         }
         root.addView(webView, FrameLayout.LayoutParams(-1, -1))
 
-        // Resident animated avatar: right column in landscape,
-        // board HTML keeps the remaining area. Clip comes from SDK
-        // avatar sync (idle/waking/working by call phase); bundled
-        // idle MP4 is the fallback before first sync.
-        avatarView = TextureView(this).apply {
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    playingAvatarKey = null
-                    render(EchoMuseRuntime.state.value)
-                }
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                    avatarPlayer?.let { applyAvatarMatrix(it.videoWidth, it.videoHeight) }
-                }
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    releaseAvatar(); return true
-                }
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-            }
-        }
-        root.addView(avatarView, FrameLayout.LayoutParams(-2, -1, Gravity.END))
-
-        // echo-muse-identical standby (fork landscape, scaled to
-        // S8 2960x1440): lake background, brand+mic top-left, big
-        // light clock left, avatar disc right (avatarView column),
-        // talk bottom-left, gear bottom-right, signal frame edge.
+        // Lake background + shade sit behind the transparent
+        // standby page (inserted under the WebView). Everything
+        // else on the standby — clock, date, weather card,
+        // schedule, avatar disc, signal frame, nameplate — is
+        // HTML (STANDBY_HTML), so Muse can restyle it by push.
         val lake = ImageView(this).apply {
             setImageResource(R.drawable.lake)
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -321,55 +283,6 @@ class MainActivity : Activity() {
                 intArrayOf(0x660A1536, 0x9E0A1536.toInt(), 0xBB0B1639.toInt()))
         }
         root.addView(shade, 1, FrameLayout.LayoutParams(-1, -1))
-        brandView = TextView(this).apply {
-            text = "Echo Muse"; textSize = 20f; setTextColor(0xFF7DE8D4.toInt())
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        root.addView(brandView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(36); topMargin = dp(28)
-        })
-        standbyClock = TextView(this).apply {
-            textSize = 84f; setTextColor(Color.WHITE)
-            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-            letterSpacing = -0.04f
-        }
-        root.addView(standbyClock, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(32); topMargin = dp(52)
-        })
-        standbyDate = TextView(this).apply { textSize = 20f; setTextColor(Color.WHITE) }
-        root.addView(standbyDate, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(36); topMargin = dp(152)
-        })
-        standbyInfo = TextView(this).apply {
-            textSize = 16f; setTextColor(0xFFB4C1DF.toInt())
-            background = pill(0x730A1536, 12)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            visibility = View.GONE
-        }
-        val infoW = minOf(dp(380), resources.displayMetrics.widthPixels - dp(64))
-        root.addView(standbyInfo, FrameLayout.LayoutParams(infoW, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(32); topMargin = dp(188)
-        })
-        standbyDest = TextView(this).apply {
-            textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-            background = pill(0xCC1A2138.toInt(), 16)
-            setPadding(dp(16), dp(6), dp(16), dp(6))
-            visibility = if (showDestNameplate) View.VISIBLE else View.GONE
-        }
-        root.addView(standbyDest, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-            rightMargin = dp(90); bottomMargin = dp(88)
-        })
-        signalFrame = View(this).apply {
-            background = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(4), 0xFF7DE8D4.toInt())
-                cornerRadius = dp(18).toFloat()
-            }
-            isClickable = false
-        }
-        root.addView(signalFrame, FrameLayout.LayoutParams(-1, -1))
-        applySafeInsets()
-        clockHandler.post(clockTick)
 
         pinnedBar = TextView(this).apply {
             setTextColor(INK)
@@ -487,9 +400,6 @@ class MainActivity : Activity() {
     private fun applyLayoutPrefs() {
         if (!::leftChrome.isInitialized) return
         leftChrome.visibility = if (showMicMeter) View.VISIBLE else View.GONE
-        if (::standbyDest.isInitialized) {
-            standbyDest.visibility = if (showDestNameplate) View.VISIBLE else View.GONE
-        }
         val gravity = Gravity.BOTTOM or when (talkPos) {
             0 -> Gravity.START; 2 -> Gravity.END; else -> Gravity.CENTER_HORIZONTAL
         }
@@ -501,75 +411,81 @@ class MainActivity : Activity() {
         talkButton.textSize = if (talkBig) 22f else 15f
         talkButton.minHeight = dp(if (talkBig) 72 else 48)
         talkButton.setPadding(dp(if (talkBig) 36 else 20), dp(8), dp(if (talkBig) 36 else 20), dp(8))
-        if (::avatarView.isInitialized) {
-            val dm = resources.displayMetrics
-            val landscape = dm.widthPixels > dm.heightPixels
-            val aw = if (showAvatar) (dm.widthPixels * avatarWidthPct / 100) else 0
-            avatarView.visibility = if (showAvatar) View.VISIBLE else View.GONE
-            avatarView.layoutParams = if (landscape) {
-                FrameLayout.LayoutParams(aw, -1, Gravity.END).apply {
-                    topMargin = dp(16); bottomMargin = dp(16); rightMargin = dp(16)
-                }
-            } else {
-                FrameLayout.LayoutParams(-1, (dm.heightPixels * 0.32f).toInt(), Gravity.TOP).apply {
-                    leftMargin = dp(16); rightMargin = dp(16); topMargin = dp(16)
+        // Nameplate / avatar prefs live in the page; re-feed data.
+        if (::webView.isInitialized) injectData(EchoMuseRuntime.state.value)
+    }
+
+    /** Bundled idle clip extracted to filesDir once, so the page
+     *  can play it via file:// like the synced clips. */
+    private fun bundledAvatarFile(): File {
+        val out = File(filesDir, "avatar_idle.mp4")
+        val afd = resources.openRawResourceFd(R.raw.avatar_idle)
+        try {
+            if (!out.isFile || out.length() != afd.length) {
+                afd.createInputStream().use { input ->
+                    out.outputStream().use { input.copyTo(it) }
                 }
             }
-            webView.layoutParams = FrameLayout.LayoutParams(-1, -1).apply {
-                if (landscape) rightMargin = aw
-                else topMargin = if (showAvatar) (dm.heightPixels * 0.32f).toInt() else 0
-            }
-            if (!showAvatar) releaseAvatar()
-        }
+        } finally { afd.close() }
+        return out
     }
 
-    private fun releaseAvatar() {
-        avatarPlayer?.release(); avatarPlayer = null; playingAvatarKey = null
-    }
-
-    private fun applyAvatarMatrix(videoW: Int, videoH: Int) {
-        if (!::avatarView.isInitialized) return
-        val vw = avatarView.width.toFloat(); val vh = avatarView.height.toFloat()
-        if (vw <= 0f || vh <= 0f || videoW <= 0 || videoH <= 0) return
-        val va = videoW.toFloat() / videoH.toFloat(); val wa = vw / vh
-        val m = Matrix()
-        if (va > wa) m.setScale(1f, wa / va, vw / 2f, vh / 2f)
-        else m.setScale(va / wa, 1f, vw / 2f, vh / 2f)
-        avatarView.setTransform(m)
-    }
-
-    private fun showAvatarClip(st: EchoMuseUiState) {
-        if (!::avatarView.isInitialized || !showAvatar) return
+    private fun avatarSrcFor(st: EchoMuseUiState): String {
         val assets = st.avatarAssets
         val file: File? = when (st.callPhase) {
             CallPhase.CONNECTING, CallPhase.WAKING_VM -> assets.wakingClip ?: assets.idleClip
             CallPhase.THINKING -> assets.workingClip ?: assets.idleClip
             else -> assets.idleClip
         }?.takeIf { it.isFile }
-        val key = file?.absolutePath ?: "bundled-idle"
-        if (playingAvatarKey == key && avatarPlayer != null) return
-        val texture = avatarView.surfaceTexture ?: return
-        releaseAvatar()
-        val player = MediaPlayer(); avatarPlayer = player; playingAvatarKey = key
-        try {
-            if (file != null) player.setDataSource(file.absolutePath)
-            else {
-                val afd = resources.openRawResourceFd(R.raw.avatar_idle)
-                player.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                afd.close()
-            }
-            val surface = Surface(texture)
-            try { player.setSurface(surface) } finally { surface.release() }
-            player.setVolume(0f, 0f); player.isLooping = true
-            player.setOnVideoSizeChangedListener { mp, w, h ->
-                if (mp === avatarPlayer) applyAvatarMatrix(w, h)
-            }
-            player.setOnPreparedListener { if (it === avatarPlayer) it.start() }
-            player.setOnErrorListener { mp, _, _ ->
-                if (mp === avatarPlayer) releaseAvatar(); true
-            }
-            player.prepareAsync()
-        } catch (_: Exception) { releaseAvatar() }
+        val chosen = file ?: bundledAvatarFile()
+        return "file://" + chosen.absolutePath
+    }
+
+    /** Feed live data into the standby page. Pages without a
+     *  __mbData handler (arbitrary pushed boards) ignore this. */
+    private fun injectData(st: EchoMuseUiState) {
+        if (!::webView.isInitialized) return
+        val today = st.board.weekly.firstOrNull()
+        val weather = JSONObject().apply {
+            put("region", st.boardRegion?.cityName?.ifBlank { st.boardRegion.areaName }
+                ?: "板橋区")
+            st.board.currentTempC?.let { put("current", it) }
+            today?.let { put("condition", weatherText(it.weatherCode)) }
+            today?.tempMax?.let { put("high", it) }
+            today?.tempMin?.let { put("low", it) }
+            st.board.precipText?.let { put("precip", it) }
+            st.board.warningText?.let { put("warning", it) }
+        }
+        val schedule = JSONArray()
+        st.calendarEvents.take(2).forEach { ev ->
+            val t = if (ev.allDay) "終日" else
+                SimpleDateFormat("M/d HH:mm", Locale.JAPAN).format(Date(ev.startMs))
+            schedule.put("$t　${ev.summary}")
+        }
+        val frameColor = when (st.callPhase) {
+            CallPhase.LISTENING -> "rgba(125,232,212,.95)"
+            CallPhase.SPEAKING -> "rgba(255,180,58,.95)"
+            CallPhase.THINKING, CallPhase.CONNECTING, CallPhase.WAKING_VM ->
+                "rgba(180,193,223,.9)"
+            CallPhase.IDLE -> if (st.wakeListeningActive)
+                "rgba(125,232,212,.45)" else "rgba(74,58,44,.5)"
+        }
+        val data = JSONObject().apply {
+            put("frameColor", frameColor)
+            put("avatarSrc", avatarSrcFor(st))
+            put("avatarVisible", showAvatar)
+            put("avatarVw", avatarWidthPct + 4)
+            put("weather", weather)
+            put("schedule", schedule)
+            put("nameplate", JSONObject().apply {
+                put("show", showDestNameplate)
+                put("text", "宛先：" + st.destLabel)
+            })
+        }.toString()
+        if (data == lastInjectedData) return
+        lastInjectedData = data
+        webView.evaluateJavascript(
+            "window.__mbData && window.__mbData($data)", null)
     }
 
     private fun applyBoardScale() {
@@ -787,7 +703,7 @@ class MainActivity : Activity() {
         })
 
         settingsBody.addView(label("畫板", bold = true))
-        settingsBody.addView(action("清除畫板（返預設時鐘）") {
+        settingsBody.addView(action("清除畫板（返待機畫面）") {
             EchoMuseRuntime.showBoard("")
             toggleSettings(false)
         })
@@ -833,9 +749,13 @@ class MainActivity : Activity() {
         }
         if (st.boardVersion != shownBoardVersion) {
             shownBoardVersion = st.boardVersion
-            val html = st.boardHtml.ifBlank { DEFAULT_BOARD_HTML }
-            webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
-            webView.postDelayed({ applyBoardScale() }, 300)
+            // Blank board = standby layout. It is HTML either way,
+            // so a pushed layout and the default standby behave
+            // identically (data injection, clock, avatar).
+            val html = st.boardHtml.ifBlank { STANDBY_HTML }
+            lastInjectedData = null
+            webView.loadDataWithBaseURL(
+                "file:///android_asset/", html, "text/html", "utf-8", null)
         }
         pinnedBar.visibility = if (st.pinnedNotice.isBlank()) View.GONE else View.VISIBLE
         pinnedBar.text = st.pinnedNotice
@@ -855,39 +775,7 @@ class MainActivity : Activity() {
             else -> "收音 RMS ${st.micLevelRms}"
         }
         dimOverlay.visibility = if (st.nightDimEnabled) View.VISIBLE else View.GONE
-        showAvatarClip(st)
-        standbyDest.text = "宛先：" + st.destLabel
-        val infoParts = mutableListOf<String>()
-        val today = st.board.weekly.firstOrNull()
-        if (st.boardRegion != null && (st.board.currentTempC != null || today != null)) {
-            val head = mutableListOf(st.boardRegion.cityName.ifBlank { st.boardRegion.areaName })
-            st.board.currentTempC?.let { head.add("${it}℃") }
-            today?.let { head.add(weatherText(it.weatherCode)) }
-            infoParts.add(head.joinToString("　"))
-            val sub = mutableListOf<String>()
-            today?.tempMax?.let { sub.add("最高 ${it}℃") }
-            today?.tempMin?.let { sub.add("最低 ${it}℃") }
-            st.board.precipText?.let { sub.add(it) }
-            if (sub.isNotEmpty()) infoParts.add(sub.joinToString("　"))
-        }
-        st.board.warningText?.let { infoParts.add(it) }
-        st.calendarEvents.take(if (infoParts.isEmpty()) 3 else 1).forEach { ev ->
-            val t = if (ev.allDay) "終日" else
-                SimpleDateFormat("M/d HH:mm", Locale.JAPAN).format(Date(ev.startMs))
-            infoParts.add("$t　${ev.summary}")
-        }
-        standbyInfo.text = infoParts.joinToString("\n")
-        standbyInfo.visibility = if (infoParts.isEmpty()) View.GONE else View.VISIBLE
-        // board.show canvas sits under standby chrome; visible only
-        // when Muse pushed a board (default = echo-muse standby).
-        webView.visibility = if (st.boardHtml.isBlank()) View.GONE else View.VISIBLE
-        val frameColor = when (st.callPhase) {
-            CallPhase.LISTENING -> 0xFF7DE8D4.toInt()
-            CallPhase.SPEAKING -> 0xFFFFB43A.toInt()
-            CallPhase.THINKING, CallPhase.CONNECTING, CallPhase.WAKING_VM -> 0xFFB4C1DF.toInt()
-            CallPhase.IDLE -> if (st.wakeListeningActive) 0x667DE8D4 else 0x334A3A2C
-        }
-        (signalFrame.background as? GradientDrawable)?.setStroke(dp(4), frameColor)
+        injectData(st)
         if (settingsOpen) diagText?.text = diagString(st)
         setMeter(micMeterFill, st.micLevelRms)
         val inCall = st.callPhase != CallPhase.IDLE
@@ -937,51 +825,134 @@ class MainActivity : Activity() {
         private val MUTED = 0xFFC4B096.toInt()   // dim house light
         private val AMBER = 0xFFFFB43A.toInt()   // penlight amber, the one accent
 
-        private val DEFAULT_BOARD_HTML = """
-            <!DOCTYPE html><html><head><meta charset="utf-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <style>
-              *{box-sizing:border-box}
-              body{margin:0;background:#14100E;color:#F5EDE3;
-                   font-family:"Noto Sans TC","Noto Sans JP",sans-serif;
-                   height:100vh;overflow:hidden}
-              main{display:flex;height:100vh;align-items:center;
-                   padding:6vh 7vw;gap:6vw}
-              #clock{font-size:36vh;font-weight:600;line-height:.95;
-                     font-variant-numeric:tabular-nums;letter-spacing:-.01em}
-              #rule{width:.55vh;align-self:stretch;background:#4A3A2C;border-radius:1vh}
-              #side{display:flex;flex-direction:column;gap:3vh;max-width:32vw}
-              #date{font-size:11vh;font-weight:600;line-height:1.15}
-              #weekday{font-size:9vh;color:#C4B096}
-              #hint{font-size:6vh;line-height:1.4;color:#C4B096;margin-top:4vh}
-              #hint b{color:#FFB43A;font-weight:600}
-              @media (orientation:portrait){
-                main{flex-direction:column;justify-content:center;text-align:center}
-                #clock{font-size:24vw}#rule{width:40vw;height:.5vw;align-self:center}
-                #date{font-size:8vw}#weekday{font-size:7vw}#hint{font-size:6vw}
-              }
-            </style></head><body>
-            <main>
-              <div id="clock">--:--</div>
-              <div id="rule"></div>
-              <div id="side">
-                <div id="date"></div>
-                <div id="weekday"></div>
-                <div id="hint">嗌 <b>Hey Muse</b> 或者撳「講嘢」</div>
-              </div>
-            </main>
-            <script>
-              function tick(){
-                var d=new Date();
-                document.getElementById('clock').textContent=
-                  String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
-                var days=['星期日','星期一','星期二','星期三','星期四','星期五','星期六'];
-                document.getElementById('date').textContent=
-                  (d.getMonth()+1)+'月'+d.getDate()+'日';
-                document.getElementById('weekday').textContent=days[d.getDay()];
-              }
-              tick(); setInterval(tick,1000);
-            </script></body></html>
+        private val STANDBY_HTML = """
+<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  :root{--frame:rgba(125,232,212,.45);--avatar-vw:32vw}
+  html,body{height:100%}
+  body{background:transparent;color:#fff;overflow:hidden;
+       font-family:"Noto Sans JP","Noto Sans TC",sans-serif}
+  /* Signal frame: inside the S8 curved-edge safe area
+     (landscape curve = top/bottom edges, ~16dp). */
+  #frame{position:fixed;top:5vh;bottom:5vh;left:2.5vw;right:2.5vw;
+         border:3px solid var(--frame);border-radius:20px;
+         pointer-events:none;z-index:5}
+  main{display:flex;height:100vh;align-items:center;gap:4vw;
+       /* bottom padding clears the native chrome row
+          (status/mic left, talk centre, gear right) */
+       padding:8vh 6vw 24vh 6vw}
+  #left{flex:1 1 auto;min-width:0}
+  #brand{font-size:5vh;font-weight:700;color:#7DE8D4;letter-spacing:.02em}
+  #clock{font-size:21vh;font-weight:300;line-height:1.02;
+         font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  #date{font-size:5.5vh;margin-top:1vh}
+  #weather{margin-top:3.5vh;background:rgba(10,21,54,.58);
+           border:1px solid rgba(180,193,223,.28);border-radius:16px;
+           padding:2.2vh 2.4vw;max-width:44vw}
+  #weatherHead{font-size:5vh;font-weight:600;line-height:1.25}
+  #weatherSub{font-size:4vh;color:#B4C1DF;line-height:1.4;margin-top:.6vh}
+  #weatherWarn{font-size:4vh;color:#FFB43A;line-height:1.4;margin-top:.6vh;display:none}
+  #schedule{margin-top:2.5vh;font-size:4vh;color:#DCE6F7;line-height:1.5;
+            text-shadow:0 1px 6px rgba(0,0,0,.6)}
+  #right{flex:0 0 auto;display:flex;flex-direction:column;
+         align-items:center;gap:2.5vh}
+  /* Avatar disc: square, capped by height AND width so it can
+     never cross the safe frame or the bottom chrome. */
+  #avatarDisc{width:min(var(--avatar-vw),52vh);aspect-ratio:1/1;
+              border-radius:50%;overflow:hidden;
+              border:2px solid rgba(125,232,212,.55);
+              background:rgba(10,21,54,.45)}
+  #avatar{width:100%;height:100%;object-fit:cover;display:block}
+  #nameplate{display:none;background:rgba(26,33,56,.85);color:#fff;
+             font-size:3.6vh;padding:1vh 2.4vw;border-radius:999px}
+  @media (orientation:portrait){
+    main{flex-direction:column;justify-content:flex-start;gap:3vh;
+         padding:6vh 8vw 20vh 8vw;text-align:center}
+    #brand{font-size:4vw}#clock{font-size:20vw}#date{font-size:5vw}
+    #weather{max-width:none;margin-top:2.5vh;padding:2vh 5vw}
+    #weatherHead{font-size:5.5vw}#weatherSub,#weatherWarn,#schedule{font-size:4.5vw}
+    #avatarDisc{width:min(62vw,34vh)}
+    #nameplate{font-size:4vw}
+    #frame{top:3vh;bottom:3vh;left:4vw;right:4vw}
+  }
+</style></head><body>
+<div id="frame"></div>
+<main>
+  <section id="left">
+    <div id="brand">Echo Muse</div>
+    <div id="clock">--:--</div>
+    <div id="date"></div>
+    <div id="weather">
+      <div id="weatherHead">板橋区　天気取得中…</div>
+      <div id="weatherSub"></div>
+      <div id="weatherWarn"></div>
+    </div>
+    <div id="schedule"></div>
+  </section>
+  <section id="right">
+    <div id="avatarDisc"><video id="avatar" autoplay muted loop playsinline></video></div>
+    <div id="nameplate"></div>
+  </section>
+</main>
+<script>
+  function tick(){
+    var d=new Date();
+    document.getElementById('clock').textContent=
+      String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
+    var days=['日曜日','月曜日','火曜日','水曜日','木曜日','金曜日','土曜日'];
+    document.getElementById('date').textContent=
+      (d.getMonth()+1)+'月'+d.getDate()+'日 '+days[d.getDay()];
+  }
+  tick(); setInterval(tick,1000);
+
+  /* Native -> page data contract. Muse pushes new standby layouts
+     as HTML; as long as the page defines window.__mbData and the
+     element ids it wants fed, native keeps supplying live data:
+     {frameColor, avatarSrc, avatarVisible, avatarVw,
+      weather:{region,current,condition,high,low,precip,warning},
+      schedule:[string], nameplate:{show,text}}            */
+  var lastAvatarSrc='';
+  window.__mbData=function(d){
+    if(!d) return;
+    if(d.frameColor) document.documentElement.style.setProperty('--frame',d.frameColor);
+    if(d.avatarVw) document.documentElement.style.setProperty('--avatar-vw',d.avatarVw+'vw');
+    var disc=document.getElementById('avatarDisc');
+    if(disc) disc.style.display=(d.avatarVisible===false)?'none':'';
+    var v=document.getElementById('avatar');
+    if(v && d.avatarSrc && d.avatarSrc!==lastAvatarSrc){
+      lastAvatarSrc=d.avatarSrc; v.src=d.avatarSrc;
+      var p=v.play(); if(p&&p.catch) p.catch(function(){});
+    }
+    if(d.weather){
+      var w=d.weather, head=[w.region||'板橋区'];
+      if(w.current!=null) head.push(w.current+'℃');
+      if(w.condition) head.push(w.condition);
+      if(w.current==null && !w.condition) head.push('天気取得中…');
+      document.getElementById('weatherHead').textContent=head.join('　');
+      var sub=[];
+      if(w.high!=null) sub.push('最高 '+w.high+'℃');
+      if(w.low!=null) sub.push('最低 '+w.low+'℃');
+      if(w.precip) sub.push(w.precip);
+      document.getElementById('weatherSub').textContent=sub.join('　');
+      var warn=document.getElementById('weatherWarn');
+      warn.textContent=w.warning||'';
+      warn.style.display=w.warning?'block':'none';
+    }
+    if(d.schedule){
+      document.getElementById('schedule').innerHTML=
+        d.schedule.map(function(s){
+          return '<div>'+String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')+'</div>';
+        }).join('');
+    }
+    if(d.nameplate){
+      var np=document.getElementById('nameplate');
+      np.textContent=d.nameplate.text||'';
+      np.style.display=d.nameplate.show?'block':'none';
+    }
+  };
+</script></body></html>
         """.trimIndent()
     }
 }
