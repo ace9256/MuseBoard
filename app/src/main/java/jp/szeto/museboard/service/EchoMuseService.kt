@@ -582,7 +582,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val limit = p.getInt(KEY_SESSION_LIMIT_SEC, 300)
             .takeIf { it in SESSION_LIMIT_CHOICES_SEC } ?: 300
         val sensitivity = try {
-            WakeSensitivity.valueOf(p.getString(KEY_WAKE_SENSITIVITY, null) ?: WakeSensitivity.DEFAULT.name)
+            WakeSensitivity.valueOf(p.getString(KEY_WAKE_SENSITIVITY, null) ?: WakeSensitivity.HIGH.name)
         } catch (_: Exception) {
             WakeSensitivity.DEFAULT
         }

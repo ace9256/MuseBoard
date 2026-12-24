@@ -6,7 +6,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.media.MediaPlayer
+import android.view.Surface
+import android.view.TextureView
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -25,13 +30,22 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
+import android.widget.ImageView
 import android.widget.TextView
+import android.os.Handler
+import android.os.Looper
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import jp.szeto.museboard.CrashActivity
+import jp.szeto.museboard.R
+import java.io.File
 import jp.szeto.museboard.CrashHandler
 import jp.szeto.museboard.service.CallPhase
 import jp.szeto.museboard.service.EchoMuseRuntime
 import jp.szeto.museboard.service.EchoMuseService
 import jp.szeto.museboard.service.EchoMuseUiState
+import jp.nuits.muse.wakeword.WakeSensitivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,6 +73,48 @@ class MainActivity : Activity() {
     private var collectJob: Job? = null
     private var shownBoardVersion = -1
     private var settingsOpen = false
+    private lateinit var leftChrome: LinearLayout
+    private lateinit var talkButton: Button
+    private lateinit var dimOverlay: View
+    // Layout prefs (Szeto-adjustable from settings, persisted locally)
+    private val uiPrefs by lazy { getSharedPreferences("museboard_ui", MODE_PRIVATE) }
+    private var boardScalePct: Int
+        get() = uiPrefs.getInt("board_scale", 100)
+        set(v) { uiPrefs.edit().putInt("board_scale", v).apply() }
+    private var showMicMeter: Boolean
+        get() = uiPrefs.getBoolean("show_mic_meter", true)
+        set(v) { uiPrefs.edit().putBoolean("show_mic_meter", v).apply() }
+    private var talkPos: Int // 0 left, 1 centre, 2 right
+        get() = uiPrefs.getInt("talk_pos", 1)
+        set(v) { uiPrefs.edit().putInt("talk_pos", v).apply() }
+    private var talkBig: Boolean
+        get() = uiPrefs.getBoolean("talk_big", false)
+        set(v) { uiPrefs.edit().putBoolean("talk_big", v).apply() }
+    private var showAvatar: Boolean
+        get() = uiPrefs.getBoolean("show_avatar", true)
+        set(v) { uiPrefs.edit().putBoolean("show_avatar", v).apply() }
+    private var avatarWidthPct: Int
+        get() = uiPrefs.getInt("avatar_width_pct", 28)
+        set(v) { uiPrefs.edit().putInt("avatar_width_pct", v).apply() }
+    private lateinit var avatarView: TextureView
+    private var avatarPlayer: MediaPlayer? = null
+    private var playingAvatarKey: String? = null
+    private lateinit var standbyClock: TextView
+    private lateinit var standbyDate: TextView
+    private lateinit var standbyInfo: TextView
+    private lateinit var standbyDest: TextView
+    private lateinit var signalFrame: View
+    private val clockHandler = Handler(Looper.getMainLooper())
+    private val clockTick = object : Runnable {
+        override fun run() {
+            if (::standbyClock.isInitialized) {
+                val now = Date()
+                standbyClock.text = SimpleDateFormat("HH:mm", Locale.JAPAN).format(now)
+                standbyDate.text = SimpleDateFormat("M月d日 EEEE", Locale.JAPAN).format(now)
+            }
+            clockHandler.postDelayed(this, 1000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -203,6 +259,91 @@ class MainActivity : Activity() {
         }
         root.addView(webView, FrameLayout.LayoutParams(-1, -1))
 
+        // Resident animated avatar: right column in landscape,
+        // board HTML keeps the remaining area. Clip comes from SDK
+        // avatar sync (idle/waking/working by call phase); bundled
+        // idle MP4 is the fallback before first sync.
+        avatarView = TextureView(this).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    playingAvatarKey = null
+                    render(EchoMuseRuntime.state.value)
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    avatarPlayer?.let { applyAvatarMatrix(it.videoWidth, it.videoHeight) }
+                }
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    releaseAvatar(); return true
+                }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+        root.addView(avatarView, FrameLayout.LayoutParams(-2, -1, Gravity.END))
+
+        // echo-muse-identical standby (fork landscape, scaled to
+        // S8 2960x1440): lake background, brand+mic top-left, big
+        // light clock left, avatar disc right (avatarView column),
+        // talk bottom-left, gear bottom-right, signal frame edge.
+        val lake = ImageView(this).apply {
+            setImageResource(R.drawable.lake)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+        }
+        root.addView(lake, 0, FrameLayout.LayoutParams(-1, -1))
+        val shade = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0x660A1536, 0x9E0A1536.toInt(), 0xBB0B1639.toInt()))
+        }
+        root.addView(shade, 1, FrameLayout.LayoutParams(-1, -1))
+        val brand = TextView(this).apply {
+            text = "Echo Muse"; textSize = 20f; setTextColor(0xFF7DE8D4.toInt())
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        root.addView(brand, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            leftMargin = dp(32); topMargin = dp(20)
+        })
+        standbyClock = TextView(this).apply {
+            textSize = 96f; setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+            letterSpacing = -0.04f
+        }
+        root.addView(standbyClock, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            leftMargin = dp(28); topMargin = dp(56)
+        })
+        standbyDate = TextView(this).apply { textSize = 22f; setTextColor(Color.WHITE) }
+        root.addView(standbyDate, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            leftMargin = dp(36); topMargin = dp(190)
+        })
+        standbyInfo = TextView(this).apply {
+            textSize = 16f; setTextColor(0xFFB4C1DF.toInt())
+            background = pill(0x730A1536, 12)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            visibility = View.GONE
+        }
+        root.addView(standbyInfo, FrameLayout.LayoutParams(dp(380), -2, Gravity.TOP or Gravity.START).apply {
+            leftMargin = dp(32); topMargin = dp(238)
+        })
+        standbyDest = TextView(this).apply {
+            textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+            background = pill(0xCC1A2138.toInt(), 16)
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+        }
+        root.addView(standbyDest, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+            rightMargin = dp(90); bottomMargin = dp(76)
+        })
+        signalFrame = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(4), 0xFF7DE8D4.toInt())
+                cornerRadius = dp(18).toFloat()
+            }
+            isClickable = false
+        }
+        root.addView(signalFrame, FrameLayout.LayoutParams(-1, -1).apply {
+            leftMargin = dp(6); rightMargin = dp(6); topMargin = dp(6); bottomMargin = dp(6)
+        })
+        clockHandler.post(clockTick)
+
         pinnedBar = TextView(this).apply {
             setTextColor(INK)
             setBackgroundColor(0xE6211A16.toInt())
@@ -236,7 +377,7 @@ class MainActivity : Activity() {
         }
         val (meterRow, fill) = micMeter()
         micMeterFill = fill
-        val leftChrome = LinearLayout(this).apply {
+        leftChrome = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(12))
             background = pill(0xCC14100E.toInt(), 12)
@@ -266,15 +407,17 @@ class MainActivity : Activity() {
             },
         )
 
-        val talk = chromeButton("講嘢", primary = true).apply {
+        talkButton = chromeButton("講嘢", primary = true).apply {
             setOnClickListener { EchoMuseRuntime.startVoiceCall("tap") }
         }
-        root.addView(
-            talk,
-            FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                bottomMargin = dp(12)
-            },
-        )
+        root.addView(talkButton, FrameLayout.LayoutParams(-2, -2))
+        dimOverlay = View(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            visibility = View.GONE
+            isClickable = false
+        }
+        root.addView(dimOverlay, FrameLayout.LayoutParams(-1, -1))
+        applyLayoutPrefs()
 
         callText = TextView(this).apply {
             setTextColor(INK)
@@ -312,6 +455,94 @@ class MainActivity : Activity() {
         root.addView(settingsOverlay, FrameLayout.LayoutParams(-1, -1))
 
         setContentView(root)
+    }
+
+    private fun applyLayoutPrefs() {
+        if (!::leftChrome.isInitialized) return
+        leftChrome.visibility = if (showMicMeter) View.VISIBLE else View.GONE
+        val gravity = Gravity.BOTTOM or when (talkPos) {
+            0 -> Gravity.START; 2 -> Gravity.END; else -> Gravity.CENTER_HORIZONTAL
+        }
+        talkButton.layoutParams = FrameLayout.LayoutParams(-2, -2, gravity).apply {
+            bottomMargin = dp(12)
+            if (talkPos == 0) leftMargin = dp(12)
+            if (talkPos == 2) rightMargin = dp(76)
+        }
+        talkButton.textSize = if (talkBig) 22f else 15f
+        talkButton.minHeight = dp(if (talkBig) 72 else 48)
+        talkButton.setPadding(dp(if (talkBig) 36 else 20), dp(8), dp(if (talkBig) 36 else 20), dp(8))
+        if (::avatarView.isInitialized) {
+            val dm = resources.displayMetrics
+            val landscape = dm.widthPixels > dm.heightPixels
+            val aw = if (showAvatar) (dm.widthPixels * avatarWidthPct / 100) else 0
+            avatarView.visibility = if (showAvatar) View.VISIBLE else View.GONE
+            avatarView.layoutParams = if (landscape) {
+                FrameLayout.LayoutParams(aw, -1, Gravity.END)
+            } else {
+                FrameLayout.LayoutParams(-1, (dm.heightPixels * 0.32f).toInt(), Gravity.TOP)
+            }
+            webView.layoutParams = FrameLayout.LayoutParams(-1, -1).apply {
+                if (landscape) rightMargin = aw
+                else topMargin = if (showAvatar) (dm.heightPixels * 0.32f).toInt() else 0
+            }
+            if (!showAvatar) releaseAvatar()
+        }
+    }
+
+    private fun releaseAvatar() {
+        avatarPlayer?.release(); avatarPlayer = null; playingAvatarKey = null
+    }
+
+    private fun applyAvatarMatrix(videoW: Int, videoH: Int) {
+        if (!::avatarView.isInitialized) return
+        val vw = avatarView.width.toFloat(); val vh = avatarView.height.toFloat()
+        if (vw <= 0f || vh <= 0f || videoW <= 0 || videoH <= 0) return
+        val va = videoW.toFloat() / videoH.toFloat(); val wa = vw / vh
+        val m = Matrix()
+        if (va > wa) m.setScale(1f, wa / va, vw / 2f, vh / 2f)
+        else m.setScale(va / wa, 1f, vw / 2f, vh / 2f)
+        avatarView.setTransform(m)
+    }
+
+    private fun showAvatarClip(st: EchoMuseUiState) {
+        if (!::avatarView.isInitialized || !showAvatar) return
+        val assets = st.avatarAssets
+        val file: File? = when (st.callPhase) {
+            CallPhase.CONNECTING, CallPhase.WAKING_VM -> assets.wakingClip ?: assets.idleClip
+            CallPhase.THINKING -> assets.workingClip ?: assets.idleClip
+            else -> assets.idleClip
+        }?.takeIf { it.isFile }
+        val key = file?.absolutePath ?: "bundled-idle"
+        if (playingAvatarKey == key && avatarPlayer != null) return
+        val texture = avatarView.surfaceTexture ?: return
+        releaseAvatar()
+        val player = MediaPlayer(); avatarPlayer = player; playingAvatarKey = key
+        try {
+            if (file != null) player.setDataSource(file.absolutePath)
+            else {
+                val afd = resources.openRawResourceFd(R.raw.avatar_idle)
+                player.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                afd.close()
+            }
+            val surface = Surface(texture)
+            try { player.setSurface(surface) } finally { surface.release() }
+            player.setVolume(0f, 0f); player.isLooping = true
+            player.setOnVideoSizeChangedListener { mp, w, h ->
+                if (mp === avatarPlayer) applyAvatarMatrix(w, h)
+            }
+            player.setOnPreparedListener { if (it === avatarPlayer) it.start() }
+            player.setOnErrorListener { mp, _, _ ->
+                if (mp === avatarPlayer) releaseAvatar(); true
+            }
+            player.prepareAsync()
+        } catch (_: Exception) { releaseAvatar() }
+    }
+
+    private fun applyBoardScale() {
+        if (!::webView.isInitialized) return
+        val z = boardScalePct / 100f
+        webView.evaluateJavascript(
+            "document.body && (document.body.style.zoom='$z')", null)
     }
 
     private fun toggleSettings(open: Boolean) {
@@ -415,6 +646,87 @@ class MainActivity : Activity() {
             }
         })
 
+        settingsBody.addView(label("宛先チャット（副聊天室）", bold = true))
+        settingsBody.addView(label(
+            "而家：${st.destLabel}（已儲存 ${st.destEntryCount} 個）\n" +
+                "喺度講嘅嘢會去副聊天室，唔撈主聊天室。副聊天室通話行映像路徑，淨係傳聲。",
+            14f, MUTED))
+        settingsBody.addView(action("新規作成（整一個新副聊天室）", primary = true) {
+            EchoMuseRuntime.generateDestinationWithFixedLabel()
+            renderSettings(EchoMuseRuntime.state.value)
+        })
+        if (st.destEntryCount > 0) {
+            settingsBody.addView(action("切替（下一個已儲存）") {
+                EchoMuseRuntime.cycleDestination()
+                renderSettings(EchoMuseRuntime.state.value)
+            })
+            settingsBody.addView(action("返主聊天室") {
+                EchoMuseRuntime.clearDestination()
+                renderSettings(EchoMuseRuntime.state.value)
+            })
+        }
+
+        settingsBody.addView(label("版面調整", bold = true))
+        settingsBody.addView(label(
+            "主畫面版面由 Muse 推送嘅 HTML 控制；以下調整本機 chrome 同整體縮放。",
+            14f, MUTED))
+        settingsBody.addView(action("畫板縮放：${boardScalePct}%（撳切換）") {
+            boardScalePct = when (boardScalePct) { 80 -> 100; 100 -> 120; 120 -> 140; else -> 80 }
+            applyBoardScale(); renderSettings(EchoMuseRuntime.state.value)
+        })
+        settingsBody.addView(Switch(this).apply {
+            text = "顯示收音電平"; setTextColor(INK); isChecked = showMicMeter
+            setOnCheckedChangeListener { _, c -> showMicMeter = c; applyLayoutPrefs() }
+        })
+        settingsBody.addView(action("「講嘢」掣位置：${listOf("左","中","右")[talkPos]}（撳切換）") {
+            talkPos = (talkPos + 1) % 3; applyLayoutPrefs()
+            renderSettings(EchoMuseRuntime.state.value)
+        })
+        settingsBody.addView(Switch(this).apply {
+            text = "「講嘢」掣加大"; setTextColor(INK); isChecked = talkBig
+            setOnCheckedChangeListener { _, c -> talkBig = c; applyLayoutPrefs() }
+        })
+
+        settingsBody.addView(Switch(this).apply {
+            text = "常駐顯示動畫 Avatar"; setTextColor(INK); isChecked = showAvatar
+            setOnCheckedChangeListener { _, c ->
+                showAvatar = c; applyLayoutPrefs(); render(EchoMuseRuntime.state.value)
+            }
+        })
+        settingsBody.addView(action("Avatar 闊度：${avatarWidthPct}%（撳切換）") {
+            avatarWidthPct = when (avatarWidthPct) { 20 -> 28; 28 -> 36; else -> 20 }
+            applyLayoutPrefs(); renderSettings(EchoMuseRuntime.state.value)
+        })
+
+        settingsBody.addView(label("通話", bold = true))
+        settingsBody.addView(action("喚醒感度：${when (st.wakeSensitivity) {
+            WakeSensitivity.LOW -> "低"; WakeSensitivity.DEFAULT -> "標準"; WakeSensitivity.HIGH -> "高"
+        }}（撳切換）") {
+            EchoMuseRuntime.setWakeSensitivity(when (st.wakeSensitivity) {
+                WakeSensitivity.LOW -> WakeSensitivity.DEFAULT
+                WakeSensitivity.DEFAULT -> WakeSensitivity.HIGH
+                WakeSensitivity.HIGH -> WakeSensitivity.LOW
+            }); renderSettings(EchoMuseRuntime.state.value)
+        })
+        settingsBody.addView(action("通話上限：${st.sessionLimitSec / 60} 分鐘（撳切換）") {
+            val choices = listOf(300, 600, 900, 1800, 3600)
+            val next = choices[(choices.indexOf(st.sessionLimitSec).coerceAtLeast(0) + 1) % choices.size]
+            EchoMuseRuntime.setSessionLimitSec(next)
+            renderSettings(EchoMuseRuntime.state.value)
+        })
+        settingsBody.addView(Switch(this).apply {
+            text = "軟件靜音（唔收音）"; setTextColor(INK); isChecked = st.softwareMicMuted
+            setOnCheckedChangeListener { _, _ -> EchoMuseRuntime.toggleSoftwareMicMuted() }
+        })
+        settingsBody.addView(Switch(this).apply {
+            text = "夜間減光"; setTextColor(INK); isChecked = st.nightDimEnabled
+            setOnCheckedChangeListener { _, _ -> EchoMuseRuntime.toggleNightDim() }
+        })
+        settingsBody.addView(Switch(this).apply {
+            text = "主聊天室用映像路徑"; setTextColor(INK); isChecked = st.videoCallEnabled
+            setOnCheckedChangeListener { _, _ -> EchoMuseRuntime.toggleVideoCallMode() }
+        })
+
         settingsBody.addView(label("畫板", bold = true))
         settingsBody.addView(action("清除畫板（返預設時鐘）") {
             EchoMuseRuntime.showBoard("")
@@ -464,6 +776,7 @@ class MainActivity : Activity() {
             shownBoardVersion = st.boardVersion
             val html = st.boardHtml.ifBlank { DEFAULT_BOARD_HTML }
             webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+            webView.postDelayed({ applyBoardScale() }, 300)
         }
         pinnedBar.visibility = if (st.pinnedNotice.isBlank()) View.GONE else View.VISIBLE
         pinnedBar.text = st.pinnedNotice
@@ -482,6 +795,30 @@ class MainActivity : Activity() {
             st.wakeListeningActive -> "收音 Hey Muse RMS ${st.micLevelRms}"
             else -> "收音 RMS ${st.micLevelRms}"
         }
+        dimOverlay.visibility = if (st.nightDimEnabled) View.VISIBLE else View.GONE
+        showAvatarClip(st)
+        standbyDest.text = "宛先：" + st.destLabel
+        val infoParts = mutableListOf<String>()
+        st.board.precipText?.let { infoParts.add("これから2時間　$it") }
+        st.board.currentTempC?.let { infoParts.add("現在 ${it}℃") }
+        st.board.warningText?.let { infoParts.add(it) }
+        st.calendarEvents.take(3).forEach { ev ->
+            val t = if (ev.allDay) "終日" else
+                SimpleDateFormat("M/d HH:mm", Locale.JAPAN).format(Date(ev.startMs))
+            infoParts.add("$t　${ev.summary}")
+        }
+        standbyInfo.text = infoParts.joinToString("\n")
+        standbyInfo.visibility = if (infoParts.isEmpty()) View.GONE else View.VISIBLE
+        // board.show canvas sits under standby chrome; visible only
+        // when Muse pushed a board (default = echo-muse standby).
+        webView.visibility = if (st.boardHtml.isBlank()) View.GONE else View.VISIBLE
+        val frameColor = when (st.callPhase) {
+            CallPhase.LISTENING -> 0xFF7DE8D4.toInt()
+            CallPhase.SPEAKING -> 0xFFFFB43A.toInt()
+            CallPhase.THINKING, CallPhase.CONNECTING, CallPhase.WAKING_VM -> 0xFFB4C1DF.toInt()
+            CallPhase.IDLE -> if (st.wakeListeningActive) 0x667DE8D4 else 0x334A3A2C
+        }
+        (signalFrame.background as? GradientDrawable)?.setStroke(dp(4), frameColor)
         if (settingsOpen) diagText?.text = diagString(st)
         setMeter(micMeterFill, st.micLevelRms)
         val inCall = st.callPhase != CallPhase.IDLE
