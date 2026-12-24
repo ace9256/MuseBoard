@@ -45,6 +45,7 @@ import jp.szeto.museboard.service.CallPhase
 import jp.szeto.museboard.service.EchoMuseRuntime
 import jp.szeto.museboard.service.EchoMuseService
 import jp.szeto.museboard.service.EchoMuseUiState
+import jp.szeto.museboard.board.weatherText
 import jp.nuits.muse.wakeword.WakeSensitivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -104,6 +105,8 @@ class MainActivity : Activity() {
     private lateinit var standbyInfo: TextView
     private lateinit var standbyDest: TextView
     private lateinit var signalFrame: View
+    private lateinit var brandView: TextView
+    private lateinit var gearButton: Button
     private val clockHandler = Handler(Looper.getMainLooper())
     private val clockTick = object : Runnable {
         override fun run() {
@@ -134,6 +137,26 @@ class MainActivity : Activity() {
         super.onConfigurationChanged(newConfig)
         applyPhoneModeForOrientation()
         applyImmersiveFullscreen()
+        applySafeInsets()
+        applyLayoutPrefs()
+    }
+
+    /** Galaxy S8 Infinity Display: the curved long edges become the
+     *  top/bottom edges in landscape. Anything drawn within ~16dp of
+     *  them is bent/clipped (v0.1.3 signal frame at 6dp was cut
+     *  through on the top edge). Backgrounds bleed to the edge;
+     *  frame + controls stay inside the flat area. */
+    private fun applySafeInsets() {
+        if (!::signalFrame.isInitialized) return
+        val dm = resources.displayMetrics
+        val landscape = dm.widthPixels > dm.heightPixels
+        val curve = dp(16); val flat = dp(12)
+        signalFrame.layoutParams = FrameLayout.LayoutParams(-1, -1).apply {
+            leftMargin = if (landscape) flat else curve
+            rightMargin = if (landscape) flat else curve
+            topMargin = if (landscape) curve else flat
+            bottomMargin = if (landscape) curve else flat
+        }
     }
 
     /** Fork semantics: phone mode (foreground gate on wake detection)
@@ -295,24 +318,24 @@ class MainActivity : Activity() {
                 intArrayOf(0x660A1536, 0x9E0A1536.toInt(), 0xBB0B1639.toInt()))
         }
         root.addView(shade, 1, FrameLayout.LayoutParams(-1, -1))
-        val brand = TextView(this).apply {
+        brandView = TextView(this).apply {
             text = "Echo Muse"; textSize = 20f; setTextColor(0xFF7DE8D4.toInt())
             typeface = Typeface.DEFAULT_BOLD
         }
-        root.addView(brand, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(32); topMargin = dp(20)
+        root.addView(brandView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            leftMargin = dp(36); topMargin = dp(28)
         })
         standbyClock = TextView(this).apply {
-            textSize = 96f; setTextColor(Color.WHITE)
+            textSize = 84f; setTextColor(Color.WHITE)
             typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
             letterSpacing = -0.04f
         }
         root.addView(standbyClock, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(28); topMargin = dp(56)
+            leftMargin = dp(32); topMargin = dp(52)
         })
-        standbyDate = TextView(this).apply { textSize = 22f; setTextColor(Color.WHITE) }
+        standbyDate = TextView(this).apply { textSize = 20f; setTextColor(Color.WHITE) }
         root.addView(standbyDate, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(36); topMargin = dp(190)
+            leftMargin = dp(36); topMargin = dp(152)
         })
         standbyInfo = TextView(this).apply {
             textSize = 16f; setTextColor(0xFFB4C1DF.toInt())
@@ -320,8 +343,9 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(10), dp(16), dp(10))
             visibility = View.GONE
         }
-        root.addView(standbyInfo, FrameLayout.LayoutParams(dp(380), -2, Gravity.TOP or Gravity.START).apply {
-            leftMargin = dp(32); topMargin = dp(238)
+        val infoW = minOf(dp(380), resources.displayMetrics.widthPixels - dp(64))
+        root.addView(standbyInfo, FrameLayout.LayoutParams(infoW, -2, Gravity.TOP or Gravity.START).apply {
+            leftMargin = dp(32); topMargin = dp(188)
         })
         standbyDest = TextView(this).apply {
             textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
@@ -329,7 +353,7 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(6), dp(16), dp(6))
         }
         root.addView(standbyDest, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-            rightMargin = dp(90); bottomMargin = dp(76)
+            rightMargin = dp(90); bottomMargin = dp(88)
         })
         signalFrame = View(this).apply {
             background = GradientDrawable().apply {
@@ -339,9 +363,8 @@ class MainActivity : Activity() {
             }
             isClickable = false
         }
-        root.addView(signalFrame, FrameLayout.LayoutParams(-1, -1).apply {
-            leftMargin = dp(6); rightMargin = dp(6); topMargin = dp(6); bottomMargin = dp(6)
-        })
+        root.addView(signalFrame, FrameLayout.LayoutParams(-1, -1))
+        applySafeInsets()
         clockHandler.post(clockTick)
 
         pinnedBar = TextView(this).apply {
@@ -393,17 +416,17 @@ class MainActivity : Activity() {
         root.addView(
             leftChrome,
             FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply {
-                leftMargin = dp(12); bottomMargin = dp(12)
+                leftMargin = dp(24); bottomMargin = dp(24)
             },
         )
 
-        val gear = chromeButton("設定").apply {
+        gearButton = chromeButton("設定").apply {
             setOnClickListener { toggleSettings(!settingsOpen) }
         }
         root.addView(
-            gear,
+            gearButton,
             FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-                rightMargin = dp(12); bottomMargin = dp(12)
+                rightMargin = dp(24); bottomMargin = dp(24)
             },
         )
 
@@ -464,9 +487,9 @@ class MainActivity : Activity() {
             0 -> Gravity.START; 2 -> Gravity.END; else -> Gravity.CENTER_HORIZONTAL
         }
         talkButton.layoutParams = FrameLayout.LayoutParams(-2, -2, gravity).apply {
-            bottomMargin = dp(12)
-            if (talkPos == 0) leftMargin = dp(12)
-            if (talkPos == 2) rightMargin = dp(76)
+            bottomMargin = dp(24)
+            if (talkPos == 0) leftMargin = dp(24)
+            if (talkPos == 2) rightMargin = dp(88)
         }
         talkButton.textSize = if (talkBig) 22f else 15f
         talkButton.minHeight = dp(if (talkBig) 72 else 48)
@@ -477,9 +500,13 @@ class MainActivity : Activity() {
             val aw = if (showAvatar) (dm.widthPixels * avatarWidthPct / 100) else 0
             avatarView.visibility = if (showAvatar) View.VISIBLE else View.GONE
             avatarView.layoutParams = if (landscape) {
-                FrameLayout.LayoutParams(aw, -1, Gravity.END)
+                FrameLayout.LayoutParams(aw, -1, Gravity.END).apply {
+                    topMargin = dp(16); bottomMargin = dp(16); rightMargin = dp(16)
+                }
             } else {
-                FrameLayout.LayoutParams(-1, (dm.heightPixels * 0.32f).toInt(), Gravity.TOP)
+                FrameLayout.LayoutParams(-1, (dm.heightPixels * 0.32f).toInt(), Gravity.TOP).apply {
+                    leftMargin = dp(16); rightMargin = dp(16); topMargin = dp(16)
+                }
             }
             webView.layoutParams = FrameLayout.LayoutParams(-1, -1).apply {
                 if (landscape) rightMargin = aw
@@ -666,6 +693,27 @@ class MainActivity : Activity() {
             })
         }
 
+        settingsBody.addView(label("天氣地區", bold = true))
+        settingsBody.addView(label(
+            "而家：" + (st.boardRegion?.let { "${it.prefName} ${it.areaName} ${it.cityName}" }
+                ?: "未揀（待機唔顯示天氣）") +
+                "\n預設板橋区。撳下面逐級切換都道府県／地區／市区町村。",
+            14f, MUTED))
+        settingsBody.addView(action("都道府県（撳切換）") {
+            EchoMuseRuntime.cycleBoardRegionPref()
+            renderSettings(EchoMuseRuntime.state.value)
+        })
+        if (st.boardRegion != null) {
+            settingsBody.addView(action("地區（撳切換）") {
+                EchoMuseRuntime.cycleBoardRegionArea()
+                renderSettings(EchoMuseRuntime.state.value)
+            })
+            settingsBody.addView(action("市区町村（撳切換）") {
+                EchoMuseRuntime.cycleBoardRegionCity()
+                renderSettings(EchoMuseRuntime.state.value)
+            })
+        }
+
         settingsBody.addView(label("版面調整", bold = true))
         settingsBody.addView(label(
             "主畫面版面由 Muse 推送嘅 HTML 控制；以下調整本機 chrome 同整體縮放。",
@@ -799,10 +847,20 @@ class MainActivity : Activity() {
         showAvatarClip(st)
         standbyDest.text = "宛先：" + st.destLabel
         val infoParts = mutableListOf<String>()
-        st.board.precipText?.let { infoParts.add("これから2時間　$it") }
-        st.board.currentTempC?.let { infoParts.add("現在 ${it}℃") }
+        val today = st.board.weekly.firstOrNull()
+        if (st.boardRegion != null && (st.board.currentTempC != null || today != null)) {
+            val head = mutableListOf(st.boardRegion.cityName.ifBlank { st.boardRegion.areaName })
+            st.board.currentTempC?.let { head.add("${it}℃") }
+            today?.let { head.add(weatherText(it.weatherCode)) }
+            infoParts.add(head.joinToString("　"))
+            val sub = mutableListOf<String>()
+            today?.tempMax?.let { sub.add("最高 ${it}℃") }
+            today?.tempMin?.let { sub.add("最低 ${it}℃") }
+            st.board.precipText?.let { sub.add(it) }
+            if (sub.isNotEmpty()) infoParts.add(sub.joinToString("　"))
+        }
         st.board.warningText?.let { infoParts.add(it) }
-        st.calendarEvents.take(3).forEach { ev ->
+        st.calendarEvents.take(if (infoParts.isEmpty()) 3 else 1).forEach { ev ->
             val t = if (ev.allDay) "終日" else
                 SimpleDateFormat("M/d HH:mm", Locale.JAPAN).format(Date(ev.startMs))
             infoParts.add("$t　${ev.summary}")

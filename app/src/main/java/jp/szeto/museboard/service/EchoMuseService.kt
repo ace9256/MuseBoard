@@ -565,6 +565,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
     private const val KEY_BOARD_LAT = "board_lat"
     private const val KEY_BOARD_LON = "board_lon"
     private const val KEY_BOARD_GEO_CITY = "board_geo_city"
+    private const val KEY_BOARD_REGION_SET = "board_region_set"
     private const val KEY_CALENDAR_ICS_URLS = "calendar_ics_urls"
     private const val KEY_DESTINATION = "destination_chats"
     private const val KEY_SLIDESHOW_MANIFEST = "slideshow_manifest"
@@ -592,8 +593,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         // Board region: absent keys mean "not selected" (the default);
         // the board shows nothing until the user picks a region.
         val prefCode = p.getString(KEY_BOARD_PREF_CODE, null)
+        // MuseBoard default: 板橋区 (Szeto's home) until he picks
+        // otherwise; an explicit "not selected" is remembered via
+        // KEY_BOARD_REGION_SET and does not resurrect the default.
+        // Codes verified against the JMA area master 2026-12-24.
         val region = if (prefCode.isNullOrEmpty()) {
-            null
+            if (p.getBoolean(KEY_BOARD_REGION_SET, false)) null else BoardRegion(
+                prefCode = "130000", prefName = "東京都",
+                areaCode = "130010", areaName = "東京地方",
+                cityCode = "1311900", cityName = "板橋区",
+            )
         } else {
             BoardRegion(
                 prefCode = prefCode,
@@ -644,6 +653,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
     private fun persistBoardRegion(region: BoardRegion?) {
         val e = prefs()?.edit() ?: return
+        e.putBoolean(KEY_BOARD_REGION_SET, true)
         if (region == null) {
             e.remove(KEY_BOARD_PREF_CODE).remove(KEY_BOARD_PREF_NAME)
                 .remove(KEY_BOARD_AREA_CODE).remove(KEY_BOARD_AREA_NAME)
