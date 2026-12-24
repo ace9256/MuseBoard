@@ -4048,6 +4048,13 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                     diagLog("Diag: AudioLoop start sensitivity=" + sensitivity)
 
                     val frameShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES) // 960 samples @ 24 kHz = 40 ms
+                    // Wake-only adaptive gain: S8 far-field speech can sit
+                    // well below the level the wake model expects. Boost
+                    // quiet speech toward RMS ~2200 (max x5, slow smoothing,
+                    // soft clip) for the detector feed only; call uplink
+                    // keeps the raw frame. Loud input -> gain 1, unchanged.
+                    val boostedShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES)
+                    var wakeGain = 1.0
                     var zeroFrames = 0
                     var consecutiveReadErrors = 0
                     // WakeDiag: diagnostic-only accumulators (no effect on detection behavior).
@@ -4157,7 +4164,26 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
 
                         var woke = false
                         if (shouldDetect) {
-                            woke = detector.feed24k(frameShorts, readTotal)
+                            var sumSq = 0.0
+                            for (i in 0 until readTotal) {
+                                val v = frameShorts[i].toDouble()
+                                sumSq += v * v
+                            }
+                            val frameRms = kotlin.math.sqrt(sumSq / readTotal)
+                            if (frameRms > 120.0) {
+                                val target = (2200.0 / frameRms).coerceIn(1.0, 5.0)
+                                wakeGain += (target - wakeGain) * 0.08
+                            }
+                            woke = if (wakeGain > 1.05) {
+                                for (i in 0 until readTotal) {
+                                    val v = frameShorts[i] * wakeGain
+                                    boostedShorts[i] =
+                                        (32767.0 * kotlin.math.tanh(v / 32767.0)).toInt().toShort()
+                                }
+                                detector.feed24k(boostedShorts, readTotal)
+                            } else {
+                                detector.feed24k(frameShorts, readTotal)
+                            }
                         }
 
                         val cur = _state.value
@@ -4215,6 +4241,7 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                                         " hwMuted=" + hwMuted +
                                         " zeroFrames=" + zeroFrames +
                                         " maxRms=" + diagMaxRms.toInt() +
+                                        " wakeGain=" + String.format("%.2f", wakeGain) +
                                         " peakScore=" + (detector?.takePeakScore() ?: 0f),
                                 )
                                 diagMaxRms = 0.0

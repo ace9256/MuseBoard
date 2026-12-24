@@ -85,6 +85,9 @@ class MainActivity : Activity() {
     private var showMicMeter: Boolean
         get() = uiPrefs.getBoolean("show_mic_meter", true)
         set(v) { uiPrefs.edit().putBoolean("show_mic_meter", v).apply() }
+    private var showDestNameplate: Boolean
+        get() = uiPrefs.getBoolean("show_dest_nameplate", false)
+        set(v) { uiPrefs.edit().putBoolean("show_dest_nameplate", v).apply() }
     private var talkPos: Int // 0 left, 1 centre, 2 right
         get() = uiPrefs.getInt("talk_pos", 1)
         set(v) { uiPrefs.edit().putInt("talk_pos", v).apply() }
@@ -351,6 +354,7 @@ class MainActivity : Activity() {
             textSize = 14f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
             background = pill(0xCC1A2138.toInt(), 16)
             setPadding(dp(16), dp(6), dp(16), dp(6))
+            visibility = if (showDestNameplate) View.VISIBLE else View.GONE
         }
         root.addView(standbyDest, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(90); bottomMargin = dp(88)
@@ -483,6 +487,9 @@ class MainActivity : Activity() {
     private fun applyLayoutPrefs() {
         if (!::leftChrome.isInitialized) return
         leftChrome.visibility = if (showMicMeter) View.VISIBLE else View.GONE
+        if (::standbyDest.isInitialized) {
+            standbyDest.visibility = if (showDestNameplate) View.VISIBLE else View.GONE
+        }
         val gravity = Gravity.BOTTOM or when (talkPos) {
             0 -> Gravity.START; 2 -> Gravity.END; else -> Gravity.CENTER_HORIZONTAL
         }
@@ -726,6 +733,10 @@ class MainActivity : Activity() {
             text = "顯示收音電平"; setTextColor(INK); isChecked = showMicMeter
             setOnCheckedChangeListener { _, c -> showMicMeter = c; applyLayoutPrefs() }
         })
+        settingsBody.addView(Switch(this).apply {
+            text = "宛先名牌顯示"; setTextColor(INK); isChecked = showDestNameplate
+            setOnCheckedChangeListener { _, c -> showDestNameplate = c; applyLayoutPrefs() }
+        })
         settingsBody.addView(action("「講嘢」掣位置：${listOf("左","中","右")[talkPos]}（撳切換）") {
             talkPos = (talkPos + 1) % 3; applyLayoutPrefs()
             renderSettings(EchoMuseRuntime.state.value)
@@ -796,7 +807,7 @@ class MainActivity : Activity() {
             "服務運行：${st.serviceRunning}　收音迴路：${st.audioLoopRunning}\n" +
             "AudioRecord：${st.audioRecordState.ifBlank { "-" }}　來源：${st.micSource.ifBlank { "-" }}\n" +
             "RMS 而家：${st.micLevelRms}　近排最高：${st.peakRmsRecent}　純靜音幀：${st.zeroFrameCount}\n" +
-            "喚醒狀態：${st.wakeBlockReason.ifBlank { "-" }}　聆聽中：${st.wakeListeningActive}\n" +
+            "喚醒狀態：${st.wakeBlockReason.ifBlank { "-" }}　聆聽中：${st.wakeListeningActive}　上次喚醒分數：${"%.3f".format(st.lastWakeScore)}\n" +
             "stage：${st.effectiveStage}　phoneMode：${st.phoneMode}　前景：${st.appForeground}\n" +
             "軟件靜音：${st.softwareMicMuted}　硬件靜音(純零)：${st.hardwareMicMuted}\n" +
             "喚醒詞開：${st.wakeWordEnabled}　已配對：${st.isPaired}　通話：${st.callPhase}"
