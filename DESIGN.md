@@ -1,0 +1,38 @@
+---
+name: MuseBoard
+colors: { base: "#14100E", surface: "#211A16", ink: "#F5EDE3", muted: "#C4B096", accent: "#FFB43A" }
+typography: { display: {fontFamily: "Noto Sans TC / Noto Sans JP", fontWeight: 600}, body: {fontFamily: "Noto Sans TC / Noto Sans JP"} }
+rounded: { sm: 8px, md: 12px, pill: 24px }
+spacing: { xs: 4px, sm: 8px, md: 16px, lg: 24px, xl: 32px }
+---
+
+## Overview
+A VTuber/live desk terminal lying landscape (Galaxy S8, 2960×1440)
+in front of Szeto's monitor. One job per screen: standby tells the
+time/date and that Muse is listening; call shows phase + mic level.
+Identity from the subject's materials: live-house stage black and
+penlight amber — not gaming purple, not a gradient wash.
+
+## Colors (contrast on base, computed WCAG)
+- base #14100E warm stage black; surface #211A16 raised controls.
+- ink #F5EDE3 (16.3:1), muted #C4B096 (9.0:1) secondary text.
+- accent #FFB43A penlight amber (10.7:1): the ONE accent — primary
+  action, mic meter fill, the standby rule. Never decoration-only
+  elsewhere; state colour only.
+
+## Typography
+Noto Sans TC first (Cantonese), JP fallback; tabular numerals for
+the clock. Landscape scale in vh: clock 36vh hero, date 11vh,
+weekday 9vh, hint 6vh. Native chrome 12–24sp, 4-base spacing,
+touch targets ≥48dp.
+
+## Layout
+Landscape-first: clock left, amber rule, date/weekday/hint right
+column. Bottom native chrome: status + mic meter left, 講嘢 centre
+(primary), 設定 right. No identical-card grid, no emoji icons,
+no tracked-out caps eyebrows, no middle-dot meta strings.
+
+## Do / Don't
+- Do keep pushed boards (board.show HTML) on these tokens.
+- Don't reintroduce purple/blue gradients or #0B0B14-style tinted
+  near-black with grey-blue text (v0.1's look, rejected on device).

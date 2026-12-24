@@ -4,9 +4,14 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -33,18 +38,20 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * MuseBoard canvas: the standby screen is a full-screen WebView.
- * Muse pushes arbitrary HTML via the `board.show` gadget command;
- * the last layout persists across restarts. A gear button opens
- * minimal settings (SDK token, BLE pairing, wake word). Voice
- * calls (tap button or "Hey Muse") show a simple overlay.
+ * MuseBoard canvas: standby screen is a full-screen WebView; Muse
+ * pushes arbitrary HTML via `board.show`. Native chrome (status,
+ * mic meter, talk/gear, call + settings overlays) follows DESIGN.md
+ * tokens: live-house stage black, penlight amber as the one accent.
  */
 class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var statusBar: TextView
     private lateinit var pinnedBar: TextView
+    private lateinit var micMeterFill: View
+    private lateinit var micLabel: TextView
     private lateinit var callOverlay: LinearLayout
     private lateinit var callText: TextView
+    private lateinit var callMicFill: View
     private lateinit var settingsOverlay: ScrollView
     private lateinit var settingsBody: LinearLayout
     private var collectJob: Job? = null
@@ -59,10 +66,24 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         EchoMuseRuntime.initialize(this)
         EchoMuseService.start(this)
-        EchoMuseRuntime.setPhoneMode(true)
+        applyPhoneModeForOrientation()
         buildUi()
         requestNeededPermissions()
         applyImmersiveFullscreen()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyPhoneModeForOrientation()
+        applyImmersiveFullscreen()
+    }
+
+    /** Fork semantics: phone mode (foreground gate on wake detection)
+     *  is for portrait phones. Landscape desk use must NOT set it,
+     *  or wake detection pauses whenever foreground state hiccups. */
+    private fun applyPhoneModeForOrientation() {
+        val dm = resources.displayMetrics
+        EchoMuseRuntime.setPhoneMode(dm.heightPixels > dm.widthPixels)
     }
 
     override fun onResume() {
@@ -104,6 +125,7 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         EchoMuseRuntime.refreshPermissions()
+        if (settingsOpen) renderSettings(EchoMuseRuntime.state.value)
     }
 
     private fun requestNeededPermissions() {
@@ -122,88 +144,154 @@ class MainActivity : Activity() {
                 needed.add(Manifest.permission.BLUETOOTH_CONNECT)
             }
         }
-        if (needed.isNotEmpty()) requestPermissions(needed.toTypedArray(), 1)
+        if (needed.isNotEmpty()) {
+            requestPermissions(needed.toTypedArray(), 1)
+        } else {
+            EchoMuseRuntime.refreshPermissions()
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun pill(bg: Int, radiusDp: Int = 24): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(bg)
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+
+    private fun chromeButton(text: String, primary: Boolean = false): Button =
+        Button(this).apply {
+            this.text = text
+            textSize = 15f
+            isAllCaps = false
+            minHeight = dp(48)
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            if (primary) {
+                setTextColor(BASE)
+                background = pill(AMBER)
+            } else {
+                setTextColor(INK)
+                background = pill(SURFACE)
+            }
+        }
+
+    private fun micMeter(): Pair<LinearLayout, View> {
+        val fill = View(this).apply { setBackgroundColor(AMBER) }
+        val track = FrameLayout(this).apply {
+            background = pill(0xFF3A2E24.toInt(), 4)
+            addView(fill, FrameLayout.LayoutParams(0, -1))
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(track, LinearLayout.LayoutParams(dp(120), dp(8)))
+        }
+        return row to fill
     }
 
     private fun buildUi() {
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val root = FrameLayout(this).apply { setBackgroundColor(BASE) }
 
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.cacheMode = WebSettings.LOAD_NO_CACHE
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(BASE)
         }
         root.addView(webView, FrameLayout.LayoutParams(-1, -1))
 
         pinnedBar = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0xCC1A1A2E.toInt())
-            textSize = 18f
+            setTextColor(INK)
+            setBackgroundColor(0xE6211A16.toInt())
+            textSize = 17f
             gravity = Gravity.CENTER
-            setPadding(24, 16, 24, 16)
+            setPadding(dp(24), dp(12), dp(24), dp(12))
             visibility = View.GONE
         }
         root.addView(pinnedBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
+        // Bottom chrome: status + mic meter left, talk centre, gear right.
         statusBar = TextView(this).apply {
-            setTextColor(0xFFAAAAAA.toInt())
-            setBackgroundColor(0x88000000.toInt())
+            setTextColor(MUTED)
             textSize = 13f
-            setPadding(20, 10, 20, 10)
         }
-        root.addView(statusBar, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START))
+        micLabel = TextView(this).apply {
+            setTextColor(MUTED)
+            textSize = 12f
+            text = "收音"
+        }
+        val (meterRow, fill) = micMeter()
+        micMeterFill = fill
+        val leftChrome = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(12))
+            background = pill(0xCC14100E.toInt(), 12)
+            addView(statusBar)
+            val micRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(micLabel)
+                addView(meterRow, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+            }
+            addView(micRow, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) })
+        }
+        root.addView(
+            leftChrome,
+            FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply {
+                leftMargin = dp(12); bottomMargin = dp(12)
+            },
+        )
 
-        val gear = Button(this).apply {
-            text = "⚙"
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0x66000000)
+        val gear = chromeButton("設定").apply {
             setOnClickListener { toggleSettings(!settingsOpen) }
         }
-        root.addView(gear, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END))
+        root.addView(
+            gear,
+            FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+                rightMargin = dp(12); bottomMargin = dp(12)
+            },
+        )
 
-        val talk = Button(this).apply {
-            text = "🎙 講嘢"
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0x66224466)
+        val talk = chromeButton("講嘢", primary = true).apply {
             setOnClickListener { EchoMuseRuntime.startVoiceCall("tap") }
         }
         root.addView(
             talk,
             FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                bottomMargin = 8
+                bottomMargin = dp(12)
             },
         )
 
         callText = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 22f
+            setTextColor(INK)
+            textSize = 24f
             gravity = Gravity.CENTER
-            setPadding(32, 32, 32, 32)
+            setPadding(dp(32), dp(16), dp(32), dp(16))
         }
-        val hangup = Button(this).apply {
-            text = "結束通話"
-            textSize = 20f
+        val (callMeterRow, callFill) = micMeter()
+        callMicFill = callFill
+        val hangup = chromeButton("結束通話", primary = true).apply {
             setOnClickListener { EchoMuseRuntime.hangupCall() }
         }
         callOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(0xE6101020.toInt())
+            setBackgroundColor(0xF214100E.toInt())
             visibility = View.GONE
             addView(callText)
+            addView(callMeterRow, LinearLayout.LayoutParams(-2, -2).apply {
+                gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(24)
+            })
             addView(hangup)
         }
         root.addView(callOverlay, FrameLayout.LayoutParams(-1, -1))
 
         settingsBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 40, 40, 40)
+            setPadding(dp(32), dp(24), dp(32), dp(32))
         }
         settingsOverlay = ScrollView(this).apply {
-            setBackgroundColor(0xF2141420.toInt())
+            setBackgroundColor(BASE)
             visibility = View.GONE
             addView(settingsBody)
         }
@@ -220,95 +308,127 @@ class MainActivity : Activity() {
 
     private fun renderSettings(st: EchoMuseUiState) {
         settingsBody.removeAllViews()
-        fun label(text: String, size: Float = 18f) = TextView(this).apply {
-            this.text = text
-            textSize = size
-            setTextColor(Color.WHITE)
-            setPadding(0, 24, 0, 8)
-        }
-        settingsBody.addView(label("MuseBoard 設定", 26f))
+        fun label(text: String, size: Float = 16f, color: Int = INK, bold: Boolean = false) =
+            TextView(this).apply {
+                this.text = text
+                textSize = size
+                setTextColor(color)
+                if (bold) typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(20), 0, dp(8))
+            }
+        fun action(text: String, primary: Boolean = false, onClick: () -> Unit) =
+            chromeButton(text, primary).apply {
+                setOnClickListener { onClick() }
+                layoutParams = LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) }
+            }
+
+        settingsBody.addView(label("MuseBoard 設定", 24f, INK, bold = true))
+        val micPerm = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         settingsBody.addView(
             label(
                 "狀態：${st.linkStatusText}\n" +
+                    "咪高峰權限：${if (micPerm) "已允許" else "未允許（收唔到音）"}\n" +
+                    "喚醒聆聽：${if (st.wakeListeningActive) "進行中，嗌 Hey Muse" else "未進行"}\n" +
                     "Token：${if (st.hasSdkToken) st.sdkTokenMasked else "未設定"}\n" +
                     "配對：${if (st.isPaired) "已配對 (${st.pairedUsername})" else "未配對"}\n" +
                     "裝置名：${st.bleName}",
-                16f,
+                15f, MUTED,
             ),
         )
+        if (!micPerm) {
+            settingsBody.addView(action("允許咪高峰權限", primary = true) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            })
+            settingsBody.addView(action("去系統設定開權限") {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName"),
+                    ),
+                )
+            })
+        }
 
-        settingsBody.addView(label("SDK Token（gadgets.muse.ai 攞）"))
+        settingsBody.addView(label("SDK Token（gadgets.muse.ai 攞）", bold = true))
         val tokenInput = EditText(this).apply {
             hint = "mgst_..."
-            setTextColor(Color.WHITE)
-            setHintTextColor(0xFF888888.toInt())
+            setTextColor(INK)
+            setHintTextColor(MUTED)
+            background = pill(SURFACE, 8)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         settingsBody.addView(tokenInput)
-        settingsBody.addView(Button(this).apply {
-            text = "儲存 Token"
-            setOnClickListener {
-                val r = EchoMuseRuntime.setSdkToken(tokenInput.text.toString())
-                tokenInput.setText("")
-                statusBar.text = if (r.isSuccess) "Token 已儲存" else "Token 格式唔啱"
-                renderSettings(EchoMuseRuntime.state.value)
-            }
+        settingsBody.addView(action("儲存 Token") {
+            val r = EchoMuseRuntime.setSdkToken(tokenInput.text.toString())
+            tokenInput.setText("")
+            statusBar.text = if (r.isSuccess) "Token 已儲存" else "Token 格式唔啱"
+            renderSettings(EchoMuseRuntime.state.value)
         })
 
-        settingsBody.addView(label("配對"))
-        settingsBody.addView(Button(this).apply {
-            text = if (st.pairingWindowOpen) "配對中… ${st.pairingRemainingSec}s（撳取消）" else "開始配對（10分鐘）"
-            setOnClickListener {
-                if (EchoMuseRuntime.state.value.pairingWindowOpen) {
-                    EchoMuseRuntime.stopBlePairing()
-                } else {
-                    EchoMuseRuntime.startBlePairing()
-                }
-                renderSettings(EchoMuseRuntime.state.value)
+        settingsBody.addView(label("配對", bold = true))
+        settingsBody.addView(action(
+            if (st.pairingWindowOpen) "配對中… ${st.pairingRemainingSec}s（撳取消）" else "開始配對（10分鐘）",
+        ) {
+            if (EchoMuseRuntime.state.value.pairingWindowOpen) {
+                EchoMuseRuntime.stopBlePairing()
+            } else {
+                EchoMuseRuntime.startBlePairing()
             }
+            renderSettings(EchoMuseRuntime.state.value)
         })
         settingsBody.addView(
             label(
                 "手機 Muse app：Settings → Devices → Developer mode → " +
                     "Allow community devices → Add Device → 揀 ${st.bleName}",
-                14f,
+                14f, MUTED,
             ),
         )
         if (st.isPaired) {
-            settingsBody.addView(Button(this).apply {
-                text = "解除配對"
-                setOnClickListener {
-                    EchoMuseRuntime.unpairDevice()
-                    renderSettings(EchoMuseRuntime.state.value)
-                }
+            settingsBody.addView(action("解除配對") {
+                EchoMuseRuntime.unpairDevice()
+                renderSettings(EchoMuseRuntime.state.value)
             })
         }
 
-        settingsBody.addView(label("Hey Muse 喚醒詞"))
+        settingsBody.addView(label("Hey Muse 喚醒詞", bold = true))
         settingsBody.addView(Switch(this).apply {
             text = "開喚醒詞"
-            setTextColor(Color.WHITE)
+            setTextColor(INK)
             isChecked = st.wakeWordEnabled
             setOnCheckedChangeListener { _, checked ->
                 EchoMuseRuntime.setWakeWordEnabled(checked)
             }
         })
 
-        settingsBody.addView(label("畫板"))
-        settingsBody.addView(Button(this).apply {
-            text = "清除畫板（返預設時鐘）"
-            setOnClickListener {
-                EchoMuseRuntime.showBoard("")
-                toggleSettings(false)
-            }
+        settingsBody.addView(label("畫板", bold = true))
+        settingsBody.addView(action("清除畫板（返預設時鐘）") {
+            EchoMuseRuntime.showBoard("")
+            toggleSettings(false)
         })
 
-        settingsBody.addView(Button(this).apply {
-            text = "關閉設定"
-            setOnClickListener { toggleSettings(false) }
-        })
+        settingsBody.addView(action("關閉設定", primary = true) { toggleSettings(false) })
+    }
+
+    private fun setMeter(fill: View, rms: Int) {
+        // RMS ~0 silence, ~300 quiet room, 1000+ speech close to mic.
+        val frac = (rms / 1800f).coerceIn(0f, 1f)
+        val w = (dp(120) * frac).toInt()
+        val lp = fill.layoutParams
+        if (lp.width != w) {
+            lp.width = w
+            fill.layoutParams = lp
+        }
+        fill.setBackgroundColor(if (rms > 250) AMBER else 0xFF6B5638.toInt())
     }
 
     private fun render(st: EchoMuseUiState) {
+        // MuseBoard has no setup-step screen. A leftover setup
+        // override pins effectiveStage to SETUP, which silently
+        // disables wake-word detection (it requires STANDBY).
+        if (st.setupOverrideStep != null && st.hasSdkToken && st.isPaired) {
+            EchoMuseRuntime.openSetupStep(null)
+        }
         if (st.boardVersion != shownBoardVersion) {
             shownBoardVersion = st.boardVersion
             val html = st.boardHtml.ifBlank { DEFAULT_BOARD_HTML }
@@ -317,11 +437,18 @@ class MainActivity : Activity() {
         pinnedBar.visibility = if (st.pinnedNotice.isBlank()) View.GONE else View.VISIBLE
         pinnedBar.text = st.pinnedNotice
         statusBar.text = when {
-            !st.hasSdkToken -> "未設定 Token（撳 ⚙）"
-            !st.isPaired -> "未配對（撳 ⚙）"
+            !st.hasMicPermission -> "咪高峰未允許（撳設定）"
+            !st.hasSdkToken -> "未設定 Token（撳設定）"
+            !st.isPaired -> "未配對（撳設定）"
             st.linkConnected -> "● ${st.museName} 已連接"
             else -> "○ ${st.linkStatusText}"
         }
+        micLabel.text = when {
+            !st.hasMicPermission -> "收音 未允許"
+            st.wakeListeningActive -> "收音 Hey Muse"
+            else -> "收音"
+        }
+        setMeter(micMeterFill, st.micLevelRms)
         val inCall = st.callPhase != CallPhase.IDLE
         callOverlay.visibility = if (inCall) View.VISIBLE else View.GONE
         if (inCall) {
@@ -334,11 +461,7 @@ class MainActivity : Activity() {
                 CallPhase.IDLE -> ""
             }
             callText.text = phase + if (st.transcriptText.isBlank()) "" else "\n\n${st.transcriptText}"
-        }
-        if (settingsOpen && st.callPhase == CallPhase.IDLE) {
-            // Refresh pairing countdown/status without stealing token input focus:
-            // only re-render when pairing window state changes are visible via status.
-            // (Full re-render on every state tick would clear the token field.)
+            setMeter(callMicFill, maxOf(st.micLevelRms, st.micRms))
         }
     }
 
@@ -365,26 +488,56 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        // DESIGN.md tokens. Contrast on BASE: INK 16.3:1, MUTED 9.0:1,
+        // AMBER 10.7:1 (computed, WCAG AA pass for body text).
+        private val BASE = 0xFF14100E.toInt()    // live-house stage black (warm)
+        private val SURFACE = 0xFF211A16.toInt() // raised warm surface
+        private val INK = 0xFFF5EDE3.toInt()     // warm paper white
+        private val MUTED = 0xFFC4B096.toInt()   // dim house light
+        private val AMBER = 0xFFFFB43A.toInt()   // penlight amber, the one accent
+
         private val DEFAULT_BOARD_HTML = """
             <!DOCTYPE html><html><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <style>
-              body{margin:0;background:#0b0b14;color:#fff;font-family:sans-serif;
-                   display:flex;flex-direction:column;align-items:center;justify-content:center;
-                   height:100vh;text-align:center;overflow:hidden}
-              #clock{font-size:34vh;font-weight:200;line-height:1}
-              #date{font-size:9vh;color:#9aa;margin-top:2vh}
-              #brand{position:fixed;bottom:5vh;font-size:6vh;color:#667;letter-spacing:.3em}
+              *{box-sizing:border-box}
+              body{margin:0;background:#14100E;color:#F5EDE3;
+                   font-family:"Noto Sans TC","Noto Sans JP",sans-serif;
+                   height:100vh;overflow:hidden}
+              main{display:flex;height:100vh;align-items:center;
+                   padding:6vh 7vw;gap:6vw}
+              #clock{font-size:36vh;font-weight:600;line-height:.95;
+                     font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+              #rule{width:1.2vh;align-self:stretch;background:#FFB43A;border-radius:1vh}
+              #side{display:flex;flex-direction:column;gap:3vh;max-width:32vw}
+              #date{font-size:11vh;font-weight:600;line-height:1.15}
+              #weekday{font-size:9vh;color:#C4B096}
+              #hint{font-size:6vh;line-height:1.4;color:#C4B096;margin-top:4vh}
+              #hint b{color:#FFB43A;font-weight:600}
+              @media (orientation:portrait){
+                main{flex-direction:column;justify-content:center;text-align:center}
+                #clock{font-size:24vw}#rule{width:40vw;height:1vw;align-self:center}
+                #date{font-size:8vw}#weekday{font-size:7vw}#hint{font-size:6vw}
+              }
             </style></head><body>
-            <div id="clock">--:--</div><div id="date"></div><div id="brand">MUSEBOARD</div>
+            <main>
+              <div id="clock">--:--</div>
+              <div id="rule"></div>
+              <div id="side">
+                <div id="date"></div>
+                <div id="weekday"></div>
+                <div id="hint">嗌 <b>Hey Muse</b> 或者撳「講嘢」</div>
+              </div>
+            </main>
             <script>
               function tick(){
                 var d=new Date();
                 document.getElementById('clock').textContent=
                   String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
-                var days=['日','一','二','三','四','五','六'];
+                var days=['星期日','星期一','星期二','星期三','星期四','星期五','星期六'];
                 document.getElementById('date').textContent=
-                  d.getFullYear()+'年'+(d.getMonth()+1)+'月'+d.getDate()+'日 星期'+days[d.getDay()];
+                  (d.getMonth()+1)+'月'+d.getDate()+'日';
+                document.getElementById('weekday').textContent=days[d.getDay()];
               }
               tick(); setInterval(tick,1000);
             </script></body></html>

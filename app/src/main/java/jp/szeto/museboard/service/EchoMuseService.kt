@@ -184,6 +184,8 @@ data class EchoMuseUiState(
     val hardwareMicMuted: Boolean = false,
     val softwareMicMuted: Boolean = false,
     val micRms: Int = 0,
+    /** Standby/call mic level (RMS of latest frames), throttled updates for UI meter. */
+    val micLevelRms: Int = 0,
     val lastWakeScore: Float = 0f,
     val callPhase: CallPhase = CallPhase.IDLE,
     val transcriptText: String = "",
@@ -1924,7 +1926,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 prev.copy(
                     pairingWindowOpen = false,
                     pairingRemainingSec = 0,
-                    setupOverrideStep = 3,
+                    setupOverrideStep = null, // MuseBoard: no setup-step screen; non-null would pin stage=SETUP and disable wake detection
                     errorSeverity = ErrorSeverity.NONE,
                     errorMessage = "",
                 )
@@ -4016,6 +4018,7 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                     var consecutiveReadErrors = 0
                     // WakeDiag: diagnostic-only accumulators (no effect on detection behavior).
                     var lastDiagLogMs = 0L
+                    var lastMicLevelMs = 0L
                     var diagMaxRms = 0.0
 
                     while (isActive && _state.value.hasMicPermission) {
@@ -4061,6 +4064,13 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                             }
                             val rms = kotlin.math.sqrt(sumSq / readTotal)
                             if (rms > diagMaxRms) diagMaxRms = rms
+                            if (nowElapsed - lastMicLevelMs >= 150L) {
+                                lastMicLevelMs = nowElapsed
+                                val lvl = rms.toInt()
+                                if (kotlin.math.abs(lvl - _state.value.micLevelRms) > 20) {
+                                    _state.update { it.copy(micLevelRms = lvl) }
+                                }
+                            }
                             // False-accept probe: while a
                             // wake-started call runs, feed every
                             // frame's level to its watchdog.
