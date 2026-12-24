@@ -186,6 +186,14 @@ data class EchoMuseUiState(
     val micRms: Int = 0,
     /** Standby/call mic level (RMS of latest frames), throttled updates for UI meter. */
     val micLevelRms: Int = 0,
+    // Diagnostics (settings screen): why voice may not be heard.
+    val audioLoopRunning: Boolean = false,
+    val audioRecordState: String = "",
+    val micSource: String = "",
+    val zeroFrameCount: Int = 0,
+    val peakRmsRecent: Int = 0,
+    val wakeBlockReason: String = "",
+    val serviceRunning: Boolean = false,
     val lastWakeScore: Float = 0f,
     val callPhase: CallPhase = CallPhase.IDLE,
     val transcriptText: String = "",
@@ -3982,6 +3990,18 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
         }
     }
 
+    /** If capture is pure digital silence (another app holding the
+     *  mic, e.g. echo-muse / muse-gadget-everywhere still installed
+     *  and resident), reopen AudioRecord so we recover once the
+     *  other app releases it. Real mics never produce exact zeros. */
+    fun setServiceRunning(running: Boolean) {
+        _state.update { it.copy(serviceRunning = running) }
+    }
+
+    fun restartAudioLoopIfSilent(force: Boolean = false) {
+        if (force || _state.value.hardwareMicMuted) restartAudioLoop()
+    }
+
     private fun restartAudioLoop() {
         diagLog("Diag: AudioLoop restart requested")
         val prev = audioLoopJob
@@ -4009,8 +4029,12 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                 try {
                     val sensitivity = _state.value.wakeSensitivity
                     detector = WakeWordDetector(sensitivity)
-                    record = AndroidMic24kCapture().openRecord()
+                    val capture = AndroidMic24kCapture()
+                    record = capture.openRecord()
                     record.startRecording()
+                    _state.update { it.copy(audioLoopRunning = true,
+                        audioRecordState = "state=" + record.state + " recordingState=" + record.recordingState,
+                        micSource = capture.lastSourceName) }
                     diagLog("Diag: AudioLoop start sensitivity=" + sensitivity)
 
                     val frameShorts = ShortArray(RealtimeVoiceCall.FRAME_SAMPLES) // 960 samples @ 24 kHz = 40 ms
@@ -4054,6 +4078,14 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                             zeroFrames = 0
                         }
                         val hwMuted = zeroFrames >= 15 // >= 0.6s pure zero samples from privacy FPGA gate
+                        if (zeroFrames >= 375) {
+                            // 15s of exact zeros: capture is dead or
+                            // another resident app (echo-muse /
+                            // muse-gadget-everywhere) holds the mic.
+                            // Reopen AudioRecord; if the other app has
+                            // released it we recover without reinstall.
+                            throw IllegalStateException("pure digital silence 15s, reopening mic (another app may hold it)")
+                        }
 
                         // WakeDiag: track the loudest frame RMS inside the current log window.
                         try {
@@ -4067,9 +4099,9 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                             if (nowElapsed - lastMicLevelMs >= 150L) {
                                 lastMicLevelMs = nowElapsed
                                 val lvl = rms.toInt()
-                                if (kotlin.math.abs(lvl - _state.value.micLevelRms) > 20) {
-                                    _state.update { it.copy(micLevelRms = lvl) }
-                                }
+                                _state.update { it.copy(micLevelRms = lvl,
+                                    zeroFrameCount = zeroFrames,
+                                    peakRmsRecent = diagMaxRms.toInt()) }
                             }
                             // False-accept probe: while a
                             // wake-started call runs, feed every
@@ -4139,6 +4171,24 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                         // Gated by the persisted setting; read fresh each time so the
                         // settings toggle takes effect without restarting this loop.
                         try {
+                            if (nowElapsed - lastDiagLogMs >= 2000L) {
+                                val reason = when {
+                                    shouldDetect -> "聆聽中"
+                                    callActive -> "通話中"
+                                    hwMuted -> "純靜音（咪可能俾另一個app霸住）"
+                                    !curState.isPaired -> "未配對"
+                                    curState.effectiveStage != ScreenStage.STANDBY -> "stage=" + curState.effectiveStage
+                                    !curState.wakeWordEnabled -> "喚醒詞關咗"
+                                    curState.softwareMicMuted -> "軟件靜音"
+                                    !fgGateOk -> "phoneMode前景gate"
+                                    inCooldown -> "掛線冷卻"
+                                    curState.wakeAdminSuspended -> "admin暫停"
+                                    else -> "未知"
+                                }
+                                if (_state.value.wakeBlockReason != reason) {
+                                    _state.update { it.copy(wakeBlockReason = reason) }
+                                }
+                            }
                             if (curState.wakeDiagLogEnabled && nowElapsed - lastDiagLogMs >= 2000L) {
                                 lastDiagLogMs = nowElapsed
                                 Log.i(
@@ -4182,6 +4232,7 @@ An Android smartphone running MuseBoard: a canvas desk terminal. The standby scr
                     _state.update { it.copy(wakeListeningActive = false) }
                     delay(1500L)
                 } finally {
+                    _state.update { it.copy(audioLoopRunning = false, wakeListeningActive = false) }
                     try {
                         record?.stop()
                     } catch (_: Exception) {
@@ -4221,6 +4272,7 @@ class EchoMuseService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        EchoMuseRuntime.setServiceRunning(true)
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification())
         EchoMuseRuntime.initialize(this)
@@ -4233,6 +4285,7 @@ class EchoMuseService : Service() {
     }
 
     override fun onDestroy() {
+        EchoMuseRuntime.setServiceRunning(false)
         EchoMuseRuntime.closeSoundPlayer()
         super.onDestroy()
     }

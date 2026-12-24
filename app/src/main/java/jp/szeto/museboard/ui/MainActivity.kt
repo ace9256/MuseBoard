@@ -47,6 +47,8 @@ class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var statusBar: TextView
     private lateinit var pinnedBar: TextView
+    private lateinit var warnBar: TextView
+    private var diagText: TextView? = null
     private lateinit var micMeterFill: View
     private lateinit var micLabel: TextView
     private lateinit var callOverlay: LinearLayout
@@ -90,6 +92,7 @@ class MainActivity : Activity() {
         super.onResume()
         EchoMuseRuntime.setAppForeground(true)
         EchoMuseRuntime.refreshPermissions()
+        EchoMuseRuntime.restartAudioLoopIfSilent()
         applyImmersiveFullscreen()
         collectJob?.cancel()
         collectJob = CoroutineScope(Dispatchers.Main).launch {
@@ -209,6 +212,17 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         root.addView(pinnedBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        warnBar = TextView(this).apply {
+            setTextColor(0xFF14100E.toInt())
+            setBackgroundColor(AMBER)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(10), dp(24), dp(10))
+            text = "收唔到音：咪可能俾另一個 app 霸住（Echo Muse / muse-gadget-everywhere）。請關閉或解除安裝舊 app，再返嚟試。"
+            visibility = View.GONE
+        }
+        root.addView(warnBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
         // Bottom chrome: status + mic meter left, talk centre, gear right.
         statusBar = TextView(this).apply {
@@ -407,8 +421,25 @@ class MainActivity : Activity() {
             toggleSettings(false)
         })
 
+        settingsBody.addView(label("診斷", bold = true))
+        diagText = label(diagString(st), 14f, MUTED)
+        settingsBody.addView(diagText)
+        settingsBody.addView(action("重開收音（霸咪後復原）") {
+            EchoMuseRuntime.restartAudioLoopIfSilent(force = true)
+        })
+
         settingsBody.addView(action("關閉設定", primary = true) { toggleSettings(false) })
     }
+
+    private fun diagString(st: EchoMuseUiState): String =
+        "診斷（即時）\n" +
+            "服務運行：${st.serviceRunning}　收音迴路：${st.audioLoopRunning}\n" +
+            "AudioRecord：${st.audioRecordState.ifBlank { "-" }}　來源：${st.micSource.ifBlank { "-" }}\n" +
+            "RMS 而家：${st.micLevelRms}　近排最高：${st.peakRmsRecent}　純靜音幀：${st.zeroFrameCount}\n" +
+            "喚醒狀態：${st.wakeBlockReason.ifBlank { "-" }}　聆聽中：${st.wakeListeningActive}\n" +
+            "stage：${st.effectiveStage}　phoneMode：${st.phoneMode}　前景：${st.appForeground}\n" +
+            "軟件靜音：${st.softwareMicMuted}　硬件靜音(純零)：${st.hardwareMicMuted}\n" +
+            "喚醒詞開：${st.wakeWordEnabled}　已配對：${st.isPaired}　通話：${st.callPhase}"
 
     private fun setMeter(fill: View, rms: Int) {
         // RMS ~0 silence, ~300 quiet room, 1000+ speech close to mic.
@@ -443,11 +474,15 @@ class MainActivity : Activity() {
             st.linkConnected -> "● ${st.museName} 已連接"
             else -> "○ ${st.linkStatusText}"
         }
+        warnBar.visibility =
+            if (st.hasMicPermission && st.hardwareMicMuted) View.VISIBLE else View.GONE
         micLabel.text = when {
             !st.hasMicPermission -> "收音 未允許"
-            st.wakeListeningActive -> "收音 Hey Muse"
-            else -> "收音"
+            st.hardwareMicMuted -> "收音 純靜音 RMS 0"
+            st.wakeListeningActive -> "收音 Hey Muse RMS ${st.micLevelRms}"
+            else -> "收音 RMS ${st.micLevelRms}"
         }
+        if (settingsOpen) diagText?.text = diagString(st)
         setMeter(micMeterFill, st.micLevelRms)
         val inCall = st.callPhase != CallPhase.IDLE
         callOverlay.visibility = if (inCall) View.VISIBLE else View.GONE
@@ -508,7 +543,7 @@ class MainActivity : Activity() {
                    padding:6vh 7vw;gap:6vw}
               #clock{font-size:36vh;font-weight:600;line-height:.95;
                      font-variant-numeric:tabular-nums;letter-spacing:-.01em}
-              #rule{width:1.2vh;align-self:stretch;background:#FFB43A;border-radius:1vh}
+              #rule{width:.55vh;align-self:stretch;background:#4A3A2C;border-radius:1vh}
               #side{display:flex;flex-direction:column;gap:3vh;max-width:32vw}
               #date{font-size:11vh;font-weight:600;line-height:1.15}
               #weekday{font-size:9vh;color:#C4B096}
@@ -516,7 +551,7 @@ class MainActivity : Activity() {
               #hint b{color:#FFB43A;font-weight:600}
               @media (orientation:portrait){
                 main{flex-direction:column;justify-content:center;text-align:center}
-                #clock{font-size:24vw}#rule{width:40vw;height:1vw;align-self:center}
+                #clock{font-size:24vw}#rule{width:40vw;height:.5vw;align-self:center}
                 #date{font-size:8vw}#weekday{font-size:7vw}#hint{font-size:6vw}
               }
             </style></head><body>

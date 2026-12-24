@@ -147,6 +147,8 @@ object EarconPlayer {
 }
 
 class AndroidMic24kCapture {
+    var lastSourceName: String = ""
+        private set
     private val minBuf = AudioRecord.getMinBufferSize(
         RealtimeVoiceCall.SAMPLE_RATE,
         AudioFormat.CHANNEL_IN_MONO,
@@ -169,6 +171,8 @@ class AndroidMic24kCapture {
                     minBuf * 2,
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    lastSourceName = if (src == MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                        "VOICE_RECOGNITION" else "MIC"
                     return rec
                 }
                 rec.release()

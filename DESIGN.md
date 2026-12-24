@@ -17,8 +17,11 @@ penlight amber — not gaming purple, not a gradient wash.
 - base #14100E warm stage black; surface #211A16 raised controls.
 - ink #F5EDE3 (16.3:1), muted #C4B096 (9.0:1) secondary text.
 - accent #FFB43A penlight amber (10.7:1): the ONE accent — primary
-  action, mic meter fill, the standby rule. Never decoration-only
-  elsewhere; state colour only.
+  action (講嘢 button), mic meter fill when live, warning bar.
+  Never decoration-only elsewhere; state colour only. The standby
+  divider is muted #4A3A2C and thin — amber divider + amber button
+  collided on device (2026-12-24), so structure stays quiet and
+  amber means action/live only.
 
 ## Typography
 Noto Sans TC first (Cantonese), JP fallback; tabular numerals for
@@ -27,7 +30,7 @@ weekday 9vh, hint 6vh. Native chrome 12–24sp, 4-base spacing,
 touch targets ≥48dp.
 
 ## Layout
-Landscape-first: clock left, amber rule, date/weekday/hint right
+Landscape-first: clock left, quiet muted rule, date/weekday/hint right
 column. Bottom native chrome: status + mic meter left, 講嘢 centre
 (primary), 設定 right. No identical-card grid, no emoji icons,
 no tracked-out caps eyebrows, no middle-dot meta strings.
